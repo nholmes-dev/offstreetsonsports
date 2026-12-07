@@ -578,9 +578,6 @@ export default function Landing() {
             <h2 id="reviews-heading" className="text-5xl md:text-7xl font-black uppercase tracking-tighter leading-none">
               What Our <span className="text-brand">Customers Say.</span>
             </h2>
-            <p className="text-zinc-400 mt-4 text-lg max-w-xl">
-              Hear from the fighters, clubs and customers who have chosen Off Streets On Sports for their custom kit.
-            </p>
           </div>
 
           {/* Elfsight Facebook Reviews | offstreetsonsports Facebook */}
