@@ -145,6 +145,16 @@ export default function Landing() {
   const [selectedImg, setSelectedImg] = useState(null);
 
   useEffect(() => {
+    // Elfsight is mounted with the homepage, including after client-side navigation.
+    const platform = document.createElement('script');
+    platform.src = 'https://elfsightcdn.com/platform.js';
+    platform.async = true;
+    document.body.appendChild(platform);
+
+    return () => platform.remove();
+  }, []);
+
+  useEffect(() => {
     if (!selectedImg) return;
     const handler = (e) => { if (e.key === 'Escape') setSelectedImg(null); };
     window.addEventListener('keydown', handler);
@@ -555,6 +565,37 @@ export default function Landing() {
             </a>
           </motion.div>
 
+        </div>
+      </section>
+
+      {/* ── Customer Reviews ───────────────────────────────── */}
+      <section id="reviews" aria-labelledby="reviews-heading" className="bg-zinc-900 border-t border-zinc-800/60 px-4 sm:px-6 py-20 md:py-28 scroll-mt-32">
+        <div className="max-w-6xl mx-auto">
+          <div className="mb-10 md:mb-14">
+            <span className="inline-block text-brand font-black uppercase tracking-[0.15em] text-xs mb-4 border border-brand/40 px-3 py-1 rounded-full">
+              Customer Reviews
+            </span>
+            <h2 id="reviews-heading" className="text-5xl md:text-7xl font-black uppercase tracking-tighter leading-none">
+              What Our <span className="text-brand">Customers Say.</span>
+            </h2>
+            <p className="text-zinc-400 mt-4 text-lg max-w-xl">
+              Hear from the fighters, clubs and customers who have chosen Off Streets On Sports for their custom kit.
+            </p>
+          </div>
+
+          {/* Elfsight Facebook Reviews | offstreetsonsports Facebook */}
+          <div className="min-w-0 w-full">
+            <div className="elfsight-app-7e75c469-90c9-49aa-aef4-eda725d7a85c" data-elfsight-app-lazy="" />
+          </div>
+
+          <a
+            href="https://www.facebook.com/OffstreetsOnsports"
+            target="_blank"
+            rel="noreferrer"
+            className="mt-8 inline-flex items-center gap-2 border border-zinc-700 text-zinc-300 font-bold uppercase text-sm tracking-wide px-6 py-3 rounded-lg hover:border-brand hover:text-brand transition-all"
+          >
+            Find Us on Facebook <ArrowRight size={16} aria-hidden="true" />
+          </a>
         </div>
       </section>
 
