@@ -328,7 +328,7 @@ export default function Landing() {
       </div>
 
       {/* ── Stats Bar ──────────────────────────────────────── */}
-      <div className="bg-zinc-900 border-b border-zinc-800">
+      <div className="bg-zinc-950 border-b border-zinc-800">
         <div className="max-w-5xl mx-auto px-6 py-8 grid grid-cols-2 md:grid-cols-4 gap-6 text-center divide-x divide-zinc-800">
           {stats.map((s, i) => (
             <motion.div
@@ -469,7 +469,7 @@ export default function Landing() {
       </section>
 
       {/* ── Gallery ────────────────────────────────────────── */}
-      <section className="bg-zinc-900/40 border-t border-zinc-800/60 px-4 sm:px-6 py-20 md:py-28">
+      <section className="bg-zinc-950 border-t border-zinc-800/60 px-4 sm:px-6 py-20 md:py-28">
         <div className="max-w-6xl mx-auto">
 
           <motion.div
@@ -569,7 +569,7 @@ export default function Landing() {
       </section>
 
       {/* ── Customer Reviews ───────────────────────────────── */}
-      <section id="reviews" aria-labelledby="reviews-heading" className="bg-zinc-900 border-t border-zinc-800/60 px-4 sm:px-6 py-20 md:py-28 scroll-mt-32">
+      <section id="reviews" aria-labelledby="reviews-heading" className="bg-zinc-950 border-t border-zinc-800/60 px-4 sm:px-6 py-20 md:py-28 scroll-mt-32">
         <div className="max-w-6xl mx-auto">
           <div className="mb-10 md:mb-14">
             <span className="inline-block text-brand font-black uppercase tracking-[0.15em] text-xs mb-4 border border-brand/40 px-3 py-1 rounded-full">
