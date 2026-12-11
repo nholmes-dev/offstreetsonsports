@@ -25,7 +25,7 @@ jobs:
           node -e "for(const name of ['runtime','all']){const r=require('/tmp/oss-audit-'+name+'.json');console.log(name,JSON.stringify(r.metadata?.vulnerabilities||r.error));for(const [pkg,v] of Object.entries(r.vulnerabilities||{}))console.log(JSON.stringify({pkg,severity:v.severity,range:v.range,fix:v.fixAvailable,via:v.via.map(x=>typeof x==='string'?x:{title:x.title,url:x.url,range:x.range})}));}"
       - name: Evaluate remaining major security upgrades
         run: |
-          npm install --save-exact --package-lock-only --ignore-scripts react-router-dom@7.18.3
+          npm install --save-exact --package-lock-only --ignore-scripts react-router-dom@7.18.7
           npm install --save-dev --save-exact --package-lock-only --ignore-scripts vite@8.4.2 @vitejs/plugin-react@latest
           npm ci
           npm run build
