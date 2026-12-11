@@ -1,7 +1,7 @@
-import {adminIdentity} from '../_lib/access.js';
+import {adminIdentity,authStatus,setupAdmin,loginAdmin,logoutAdmin,changeAdminPassword,clearCookie,AuthError} from '../_lib/access.js';
 import {STAGES,FINISHED,DEPOSIT_REQUIRED,validReference,validToken,randomHex} from '../../src/orderWorkflow.js';
 const headers={'Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer'};
-const json=(data,status=200)=>Response.json(data,{status,headers});
+const json=(data,status=200,extra={})=>Response.json(data,{status,headers:{...headers,...extra}});
 class Problem extends Error{constructor(status,message){super(message);this.status=status;}}
 const fail=(status,message)=>{throw new Problem(status,message);};
 const clean=(v,max=2000)=>typeof v==='string'?v.trim().slice(0,max):'';
@@ -124,8 +124,19 @@ export async function onRequest(ctx){
   const db=env.DB;
   if(p[0]==='enquiries'&&p.length===1&&m==='POST')return await createPublic(ctx);
   if(p[0]==='admin'){
-   const actor=await adminIdentity(request,env);if(!actor)fail(401,'Sign in with an authorised Cloudflare Access account.');
-   if(p[1]==='me'&&p.length===2&&m==='GET')return json({email:actor,publicOrigin:env.PUBLIC_ORDER_ORIGIN||url.origin});
+   if(p[1]==='auth'&&p.length===3){
+    if(p[2]==='status'&&m==='GET')return json({...await authStatus(env),siteKey:env.TURNSTILE_SITE_KEY||null});
+    if(p[2]==='logout'&&m==='POST'){await logoutAdmin(request,env);return json({ok:true},200,{'Set-Cookie':clearCookie()});}
+    if(m==='POST'&&['setup','login','password'].includes(p[2])){
+     const b=await body(request),challenge=()=>turnstile(request,env,b.turnstileToken);
+     if(p[2]==='setup')return json(await setupAdmin(request,env,b,challenge),201);
+     if(p[2]==='login'){const result=await loginAdmin(request,env,b,challenge);return json({username:result.username},200,{'Set-Cookie':result.setCookie});}
+     await changeAdminPassword(request,env,b,challenge);return json({ok:true},200,{'Set-Cookie':clearCookie()});
+    }
+    fail(404,'Not found.');
+   }
+   const actor=await adminIdentity(request,env);if(!actor)fail(401,'Please sign in to the dashboard.');
+   if(p[1]==='me'&&p.length===2&&m==='GET')return json({username:actor,publicOrigin:env.PUBLIC_ORDER_ORIGIN||url.origin});
    if(p[1]!=='orders')fail(404,'Not found.');
    if(p.length===2&&m==='GET'){
     const page=Math.max(0,Math.min(10000,parseInt(url.searchParams.get('page')||'0',10)||0)),search=clean(url.searchParams.get('q'),200),status=clean(url.searchParams.get('status'),50);
@@ -171,5 +182,5 @@ export async function onRequest(ctx){
    if(p[2]==='files'&&p.length===4&&m==='GET')return await download(env,o,p[3]);
   }
   fail(404,'Not found.');
- }catch(e){return e instanceof Problem?json({error:e.message},e.status):json({error:'Order service temporarily unavailable. Please try again.'},503);}
+ }catch(e){return (e instanceof Problem||e instanceof AuthError)?json({error:e.message},e.status):json({error:'Order service temporarily unavailable. Please try again.'},503);}
 }
