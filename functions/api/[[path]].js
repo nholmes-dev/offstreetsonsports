@@ -12,7 +12,7 @@ const event=(db,id,actor,kind,body,visible=0)=>q(db,'INSERT INTO events(order_id
 const get=(db,id)=>q(db,'SELECT * FROM orders WHERE id=?',id).first();
 const now="strftime('%Y-%m-%dT%H:%M:%fZ','now')";
 function adminView(o){const {token_hash,submission_id,details_json,...rest}=o;return {...rest,details:JSON.parse(details_json)};}
-function publicView(o){const {id,title,customer_name,status,deposit_paid,deposit_pence,quote_pence,due_date,tracking,updated_at}=o;return {id,title,customer_name,status,deposit_paid,deposit_pence,quote_pence,due_date,tracking,updated_at,details:JSON.parse(o.details_json)};}
+function publicView(o){const {id,title,customer_name,status,deposit_paid,deposit_pence,published_quote_pence,quote_revision,quote_accepted_revision,additional_paid_pence,due_date,tracking,updated_at}=o;return {id,title,customer_name,status,deposit_paid,deposit_pence,published_quote_pence,quote_revision,quote_accepted_revision,additional_paid_pence,due_date,tracking,updated_at,details:JSON.parse(o.details_json)};}
 async function bytes(request,max){
  const reader=request.body?.getReader();if(!reader)fail(400,'Missing request body.');
  let size=0;const chunks=[];while(true){const {done,value}=await reader.read();if(done)break;size+=value.length;if(size>max){await reader.cancel();fail(413,'Request too large.');}chunks.push(value);}
@@ -61,7 +61,10 @@ async function upload(ctx,o,actor){
  const name=clean(request.headers.get('x-file-name'),150).replace(/[^\w. ()-]/g,'_')||'artwork',data=await bytes(request,5*1024*1024);
  const signature=mime==='image/png'?[137,80,78,71,13,10,26,10]:mime==='image/jpeg'?[255,216,255]:[37,80,68,70,45];
  if(!signature.every((n,i)=>data[i]===n))fail(415,'File does not match its declared format.');
- const id=randomHex(16),key=o.id+'/'+id,reserved=await q(db,'INSERT INTO attachments(id,order_id,name,mime,bytes) SELECT ?,?,?,?,? WHERE (SELECT COUNT(*) FROM attachments WHERE order_id=?)<10',id,o.id,name,mime,data.length,o.id).run();
+ const uploadId=request.headers.get('x-upload-id');
+ if(uploadId&&!/^[a-f0-9-]{36}$/.test(uploadId))fail(400,'Invalid upload identifier.');
+ if(uploadId){const previous=await q(db,'SELECT id FROM attachments WHERE order_id=? AND upload_id=?',o.id,uploadId).first();if(previous){if(await env.ARTWORK.get(o.id+'/'+previous.id))return json({id:previous.id});fail(409,'Upload is still being saved. Try again shortly.');}}
+ const id=randomHex(16),key=o.id+'/'+id,reserved=await q(db,'INSERT INTO attachments(id,order_id,name,mime,bytes,upload_id) SELECT ?,?,?,?,?,? WHERE (SELECT COUNT(*) FROM attachments WHERE order_id=?)<10',id,o.id,name,mime,data.length,uploadId||null,o.id).run();
  if(!reserved.meta.changes)fail(409,'Maximum 10 files per order.');
  try{await env.ARTWORK.put(key,data);await db.batch([event(db,o.id,actor,'Artwork','Uploaded '+name,1),q(db,"UPDATE orders SET updated_at="+now+",version=version+1 WHERE id=?",o.id)]);}
  catch(err){await env.ARTWORK.delete(key).catch(()=>{});await q(db,'DELETE FROM attachments WHERE id=?',id).run();throw err;}
@@ -77,12 +80,33 @@ async function update(db,o,b,actor){
  if(b.version!==o.version)fail(409,'Order changed. Refresh before saving.');
  if(!STAGES.includes(b.status)||typeof b.deposit_paid!=='boolean')fail(400,'Invalid stage or deposit.');
  const money=(v,nullable=false)=>{if(nullable&&v===null)return null;if(!Number.isInteger(v)||v<0||v>100000000)fail(400,'Invalid amount.');return v;};
- const quote=money(b.quote_pence,true),deposit=money(b.deposit_pence),due=clean(b.due_date,10);
+ const quote=money(b.quote_pence,true),deposit=money(b.deposit_pence),due=clean(b.due_date,10),additional=money(b.additional_paid_pence??o.additional_paid_pence),followUp=clean(b.follow_up_date??o.follow_up_date,10),action=clean(b.action_needed??o.action_needed,500);
  if(DEPOSIT_REQUIRED.includes(b.status)&&!b.deposit_paid&&deposit>0)fail(400,'Record deposit as paid or set to zero if waived before progressing.');
- if(due&&!/^\d{4}-\d{2}-\d{2}$/.test(due))fail(400,'Invalid date.');
- const result=await q(db,"UPDATE orders SET status=?,deposit_paid=?,quote_pence=?,deposit_pence=?,due_date=?,tracking=?,notes=?,version=version+1,updated_at="+now+" WHERE id=? AND version=?",b.status,+b.deposit_paid,quote,deposit,due,clean(b.tracking,500),clean(b.notes,10000),o.id,o.version).run();
+ if([due,followUp].some(d=>d&&(!/^\d{4}-\d{2}-\d{2}$/.test(d)||!Number.isFinite(Date.parse(d))||new Date(d).toISOString().slice(0,10)!==d)))fail(400,'Invalid date.');
+ if(b.status==='Quote sent'&&o.published_quote_pence==null)fail(400,'Publish the actual quote before marking it as sent.');
+ if(o.deposit_paid&&b.deposit_paid&&deposit!==o.deposit_pence)fail(400,'Mark the deposit unpaid before changing the recorded paid amount.');
+ const result=await q(db,"UPDATE orders SET status=?,deposit_paid=?,quote_pence=?,deposit_pence=?,due_date=?,tracking=?,notes=?,additional_paid_pence=?,action_needed=?,follow_up_date=?,version=version+1,updated_at="+now+" WHERE id=? AND version=?",b.status,+b.deposit_paid,quote,deposit,due,clean(b.tracking,500),clean(b.notes,10000),additional,action,followUp,o.id,o.version).run();
  if(!result.meta.changes)fail(409,'Order changed. Refresh before saving.');
  await event(db,o.id,actor,'Updated','Order details updated').run();return json({order:adminView(await get(db,o.id))});
+}
+async function publishQuote(db,o,request){
+ const b=await body(request);
+ if(FINISHED.includes(o.status))fail(409,'Order closed.');
+ if(b.version!==o.version)fail(409,'Order changed. Refresh before publishing.');
+ if(o.quote_pence==null)fail(400,'Save an actual quote first.');
+ if(o.published_quote_pence===o.quote_pence)fail(409,'This quote has already been published.');
+ const stage=['New enquiry','Awaiting information','Quote sent','Awaiting deposit'].includes(o.status)?'Quote sent':o.status;
+ const result=await q(db,"UPDATE orders SET published_quote_pence=quote_pence,quote_revision=quote_revision+1,quote_accepted_revision=NULL,status=?,version=version+1,updated_at="+now+" WHERE id=? AND version=?",stage,o.id,o.version).run();
+ if(!result.meta.changes)fail(409,'Order changed. Refresh before publishing.');
+ return json({ok:true});
+}
+async function acceptQuote(db,o,request){
+ const b=await body(request);
+ if(FINISHED.includes(o.status)||o.published_quote_pence==null||b.revision!==o.quote_revision)fail(409,'This quote is no longer available. Refresh the order.');
+ if(o.quote_accepted_revision===o.quote_revision)return json({ok:true});
+ const result=await q(db,"UPDATE orders SET quote_accepted_revision=quote_revision,version=version+1,updated_at="+now+" WHERE id=? AND quote_revision=? AND version=?",o.id,b.revision,o.version).run();
+ if(!result.meta.changes)fail(409,'Order changed. Refresh before accepting.');
+ return json({ok:true});
 }
 async function message(db,o,request,actor){
  if(actor==='Customer'&&FINISHED.includes(o.status))fail(409,'Order closed.');
@@ -95,7 +119,7 @@ export async function onRequest(ctx){
  try{
   if(m!=='GET'&&request.headers.get('Origin')!==url.origin)fail(403,'Invalid request origin.');
   const enabled=env.ORDER_SYSTEM_ENABLED==='true';
-  if(p[0]==='config'&&p.length===1&&m==='GET'){if(enabled&&(!env.DB||!env.TURNSTILE_SITE_KEY||!env.TURNSTILE_SECRET))fail(503,'Order service configuration incomplete.');return json({enabled,siteKey:enabled?env.TURNSTILE_SITE_KEY:null});}
+  if(p[0]==='config'&&p.length===1&&m==='GET'){if(enabled&&(!env.DB||!env.TURNSTILE_SITE_KEY||!env.TURNSTILE_SECRET))fail(503,'Order service configuration incomplete.');return json({enabled,siteKey:enabled?env.TURNSTILE_SITE_KEY:null,uploadsEnabled:enabled&&!!env.ARTWORK});}
   if(!enabled||!env.DB)fail(503,'Order management is not configured.');
   const db=env.DB;
   if(p[0]==='enquiries'&&p.length===1&&m==='POST')return await createPublic(ctx);
@@ -105,8 +129,13 @@ export async function onRequest(ctx){
    if(p[1]!=='orders')fail(404,'Not found.');
    if(p.length===2&&m==='GET'){
     const page=Math.max(0,Math.min(10000,parseInt(url.searchParams.get('page')||'0',10)||0)),search=clean(url.searchParams.get('q'),200),status=clean(url.searchParams.get('status'),50);
-    const rows=await q(db,"SELECT id,customer_name,title,source,status,deposit_paid,quote_pence,due_date,notification,updated_at FROM orders WHERE (?='' OR status=? OR (?='__active' AND status NOT IN ('Completed','Cancelled'))) AND (?='' OR instr(lower(customer_name||' '||email||' '||title||' '||id),lower(?))>0) ORDER BY updated_at DESC LIMIT 51 OFFSET ?",status,status,status,search,search,page*50).all();
-    const stats=await db.prepare('SELECT status,COUNT(*) AS count FROM orders GROUP BY status').all();return json({orders:rows.results.slice(0,50),more:rows.results.length>50,stats:stats.results});
+    const unread="EXISTS(SELECT 1 FROM events e WHERE e.order_id=orders.id AND e.id>orders.last_seen_event_id AND e.actor='Customer' AND e.kind IN ('Message','Artwork','Quote accepted'))";
+    const active="status NOT IN ('Completed','Cancelled')";
+    const due="follow_up_date<>'' AND follow_up_date<=date('now')";
+    const rows=await q(db,"SELECT id,customer_name,title,source,status,deposit_paid,quote_pence,published_quote_pence,due_date,follow_up_date,action_needed,notification,updated_at,("+unread+") AS unread FROM orders WHERE (?='' OR status=? OR (?='__active' AND "+active+") OR (?='__followup' AND "+active+" AND "+due+") OR (?='__unread' AND "+unread+") OR (?='__deadline' AND "+active+" AND due_date<>'' AND due_date<=date('now','+7 days'))) AND (?='' OR instr(lower(customer_name||' '||email||' '||title||' '||id),lower(?))>0) ORDER BY updated_at DESC LIMIT 51 OFFSET ?",status,status,status,status,status,status,search,search,page*50).all();
+    const stats=await db.prepare('SELECT status,COUNT(*) AS count FROM orders GROUP BY status').all();
+    const attention=await db.prepare("SELECT COALESCE(SUM(CASE WHEN "+active+" AND "+due+" THEN 1 ELSE 0 END),0) AS followups,COALESCE(SUM(CASE WHEN "+unread+" THEN 1 ELSE 0 END),0) AS unread,COALESCE(SUM(CASE WHEN "+active+" AND due_date<>'' AND due_date<=date('now','+7 days') THEN 1 ELSE 0 END),0) AS deadlines FROM orders").first();
+    return json({orders:rows.results.slice(0,50),more:rows.results.length>50,stats:stats.results,attention});
    }
    if(p.length===2&&m==='POST'){
     const b=await body(request),name=clean(b.name,200),title=clean(b.title,200),email=clean(b.email,254),phone=clean(b.phone,100);
@@ -117,6 +146,14 @@ export async function onRequest(ctx){
    if(!validReference(p[2]))fail(404,'Order not found.');const o=await get(db,p[2]);if(!o)fail(404,'Order not found.');
    if(p.length===3&&m==='GET')return await detail(env,o,true);
    if(p.length===3&&m==='PATCH')return await update(db,o,await body(request),actor);
+   if(p[3]==='publish-quote'&&p.length===4&&m==='POST')return await publishQuote(db,o,request);
+   if(p[3]==='read'&&p.length===4&&m==='POST'){
+    const b=await body(request);
+    if(!Number.isSafeInteger(b.eventId)||b.eventId<0)fail(400,'Invalid activity marker.');
+    const latest=await q(db,'SELECT COALESCE(MAX(id),0) AS id FROM events WHERE order_id=?',o.id).first();
+    if(b.eventId>latest.id)fail(400,'Invalid activity marker.');
+    await q(db,'UPDATE orders SET last_seen_event_id=MAX(last_seen_event_id,?) WHERE id=?',b.eventId,o.id).run();return json({ok:true});
+   }
    if(p[3]==='link'&&p.length===4&&m==='POST'){
     const token=randomHex();await db.batch([q(db,'UPDATE orders SET token_hash=? WHERE id=?',await hash(token),o.id),event(db,o.id,actor,'Link','Customer access link replaced')]);return json({id:o.id,token});
    }
@@ -128,6 +165,7 @@ export async function onRequest(ctx){
    const token=(request.headers.get('Authorization')||'').replace(/^Bearer /,'');if(!validToken(token))fail(404,'Order link is invalid.');
    const o=await get(db,p[1]);if(!o||o.token_hash!==await hash(token))fail(404,'Order link is invalid or has been replaced.');
    if(p.length===2&&m==='GET')return await detail(env,o,false);
+   if(p[2]==='accept-quote'&&p.length===3&&m==='POST')return await acceptQuote(db,o,request);
    if(p[2]==='message'&&p.length===3&&m==='POST')return await message(db,o,request,'Customer');
    if(p[2]==='files'&&p.length===3&&m==='POST')return await upload(ctx,o,'Customer');
    if(p[2]==='files'&&p.length===4&&m==='GET')return await download(env,o,p[3]);
