@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { useOrderSubmission, OrderSecurity, OrderReceipt } from './OrderSubmission';
+import { useOrderSubmission, OrderSecurity, OrderReceipt, SubmissionArtwork } from './OrderSubmission';
 import { motion } from 'framer-motion';
 import { CheckCircle, Send } from 'lucide-react';
 
@@ -174,14 +174,15 @@ export default function SportEnquiryForm({ sport }) {
         </p>
       )}
 
-      <OrderSecurity submission={submission} />
+      <SubmissionArtwork submission={submission} disabled={status === 'submitting'} />
+                <OrderSecurity submission={submission} />
       <button
         onClick={handleSubmit}
         disabled={!isValid || !termsAccepted || status === 'submitting' || !submission.ready}
         className="w-full bg-brand text-black font-black uppercase tracking-wide py-4 rounded-lg text-lg hover:bg-[#c99338] transition-all disabled:opacity-40 disabled:cursor-not-allowed flex items-center justify-center gap-2 shadow-[0_0_20px_rgba(182,131,50,0.3)]"
       >
         <Send size={18} />
-        {status === 'submitting' ? 'Sending...' : 'Send Enquiry'}
+        {status === 'submitting' ? (submission.progress || 'Sending...') : 'Send Enquiry'}
       </button>
       <p className="text-center text-zinc-600 text-xs">We'll get back to you within 24 hours.</p>
     </div>
