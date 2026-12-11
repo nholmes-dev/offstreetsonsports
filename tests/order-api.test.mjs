@@ -7,7 +7,7 @@ import {randomHex} from '../src/orderWorkflow.js';
 
 function database(){
  const sqlite=new DatabaseSync(':memory:');
- for(const path of ['0001_orders.sql','0002_order_history.sql','0003_quotes_and_actions.sql'])sqlite.exec(readFileSync(new URL('../migrations/'+path,import.meta.url),'utf8'));
+ for(const path of ['0001_orders.sql','0002_order_history.sql','0003_quotes_and_actions.sql','0004_admin_auth.sql'])sqlite.exec(readFileSync(new URL('../migrations/'+path,import.meta.url),'utf8'));
  const wrap=(sql,args=[])=>({
   bind:(...values)=>wrap(sql,values),
   first:async()=>sqlite.prepare(sql).get(...args)||null,
@@ -17,24 +17,36 @@ function database(){
  return {prepare:wrap,batch:async stmts=>{sqlite.exec('BEGIN');try{const results=[];for(const s of stmts)results.push(await s.run());sqlite.exec('COMMIT');return results;}catch(e){sqlite.exec('ROLLBACK');throw e;}}};
 }
 test('order lifecycle, authorisation, duplicate submissions, deposits, messages and uploads',async()=>{
- const pair=await crypto.subtle.generateKey({name:'RSASSA-PKCS1-v1_5',modulusLength:2048,publicExponent:new Uint8Array([1,0,1]),hash:'SHA-256'},true,['sign','verify']);
- const jwk=await crypto.subtle.exportKey('jwk',pair.publicKey);jwk.kid='test-key';
- const enc=v=>Buffer.from(JSON.stringify(v)).toString('base64url');
- const sign=async(claims)=>{const payload=enc({alg:'RS256',kid:'test-key'})+'.'+enc(claims);return payload+'.'+Buffer.from(await crypto.subtle.sign('RSASSA-PKCS1-v1_5',pair.privateKey,new TextEncoder().encode(payload))).toString('base64url');};
- const claims={iss:'https://test.cloudflareaccess.com',aud:['test-aud'],email:'owner@example.com',exp:Math.floor(Date.now()/1000)+600};
- const admin=await sign(claims),wrong=await sign({...claims,email:'stranger@example.com'});
+ const password='test-only-long-password-123456',newPassword='different-test-password-987654',setupToken=randomHex(),pepper=randomHex();
  const originalFetch=globalThis.fetch;
- globalThis.fetch=async url=>String(url).includes('/certs')?Response.json({keys:[jwk]}):String(url).includes('/siteverify')?Response.json({success:true,hostname:'test.example'}):(()=>{throw new Error('Unexpected network');})();
+ globalThis.fetch=async url=>String(url).includes('/siteverify')?Response.json({success:true,hostname:'test.example'}):(()=>{throw new Error('Unexpected network');})();
  const objects=new Map();
- const env={ORDER_SYSTEM_ENABLED:'true',DB:database(),ACCESS_TEAM_DOMAIN:'test.cloudflareaccess.com',ACCESS_AUD:'test-aud',ADMIN_EMAILS:'owner@example.com',TURNSTILE_SITE_KEY:'test',TURNSTILE_SECRET:'test',ARTWORK:{put:async(k,v)=>objects.set(k,v),get:async k=>objects.has(k)?{body:objects.get(k)}:null,delete:async k=>objects.delete(k)}};
+ const env={ORDER_SYSTEM_ENABLED:'true',DB:database(),ADMIN_AUTH_PEPPER:pepper,ADMIN_SETUP_TOKEN:setupToken,TURNSTILE_SITE_KEY:'test',TURNSTILE_SECRET:'test',ARTWORK:{put:async(k,v)=>objects.set(k,v),get:async k=>objects.has(k)?{body:objects.get(k)}:null,delete:async k=>objects.delete(k)}};
  const call=async(path,{method='GET',body,token,jwt,origin='https://test.example',raw,extra={},override=env}={})=>{
-  const req=new Request('https://test.example/api/'+path,{method,headers:{Origin:origin,...(body?{'Content-Type':'application/json'}:{}),...(token?{Authorization:'Bearer '+token}:{}),...(jwt?{'Cf-Access-Jwt-Assertion':jwt}:{}),...extra},body:raw??(body?JSON.stringify(body):undefined)});
+  const req=new Request('https://test.example/api/'+path,{method,headers:{Origin:origin,...(body?{'Content-Type':'application/json'}:{}),...(token?{Authorization:'Bearer '+token}:{}),...(jwt?{Cookie:jwt}:{}),...extra},body:raw??(body?JSON.stringify(body):undefined)});
   return onRequest({request:req,env:override,waitUntil:()=>{}});
  };
  try{
   assert.equal((await call('admin/orders')).status,401);
-  assert.equal((await call('admin/orders',{jwt:wrong})).status,401);
-  assert.equal((await call('admin/orders',{jwt:admin.slice(0,-10)+'AAAAAAAAAA'})).status,401);
+  assert.equal((await call('admin/orders',{extra:{'Cf-Access-Jwt-Assertion':'spoofed'}})).status,401);
+  const auth='admin/auth/',setup={username:'niomi',password,setupToken,turnstileToken:'valid'};
+  assert.equal((await (await call(auth+'status')).json()).setupAvailable,true);
+  assert.equal((await call(auth+'setup',{method:'POST',body:{...setup,setupToken:randomHex()}})).status,403);
+  assert.equal((await call(auth+'setup',{method:'POST',body:setup,origin:'https://evil.example'})).status,403);
+  assert.equal((await call(auth+'setup',{method:'POST',body:setup})).status,201);
+  assert.equal((await (await call(auth+'status')).json()).setupAvailable,false);
+  assert.equal((await call(auth+'setup',{method:'POST',body:{...setup,username:'other'}})).status,409);
+  const login={username:'niomi',password,turnstileToken:'valid'};
+  assert.equal((await call(auth+'login',{method:'POST',body:{...login,password:'wrong'}})).status,401);
+  assert.equal((await call(auth+'login',{method:'POST',body:{...login,username:'unknown'}})).status,401);
+  const signed=await call(auth+'login',{method:'POST',body:login});assert.equal(signed.status,200);
+  const cookie=signed.headers.get('Set-Cookie');assert.match(cookie,/HttpOnly/);assert.match(cookie,/Secure/);assert.match(cookie,/SameSite=Strict/);assert.match(cookie,/Path=\//);
+  const admin=cookie.split(';')[0];
+  assert.equal((await call('admin/orders',{jwt:'__Host-oss_admin='+randomHex()})).status,401);
+  assert.equal((await call('admin/orders',{jwt:admin+'; '+admin})).status,401);
+  assert.equal((await (await call('admin/me',{jwt:admin})).json()).username,'niomi');
+  const stored=await env.DB.prepare('SELECT * FROM admin_users').first();assert.notEqual(stored.password_hash,password);
+  const storedSession=await env.DB.prepare('SELECT * FROM admin_sessions').first();assert.notEqual(storedSession.token_hash,admin.split('=')[1]);
   assert.equal((await call('config',{override:{}})).status,200);
   assert.equal((await call('config',{override:{ORDER_SYSTEM_ENABLED:'true'}})).status,503);
   const token=randomHex(),request={submissionId:crypto.randomUUID(),token,source:'Kit builder',termsAccepted:true,turnstileToken:'valid',details:{Name:'Test Customer',Email:'customer@example.com','Item 1 — Product':'2x Kit','Estimated Total':'From £120'}};
@@ -98,5 +110,13 @@ test('order lifecycle, authorisation, duplicate submissions, deposits, messages 
   assert.equal((await call('orders/'+id,{token})).status,404);
   assert.equal((await call('orders/'+id,{token:rotated.token})).status,200);
   const list=await (await call('admin/orders?status=__active',{jwt:admin})).json();assert.equal(list.orders.length,2);
+  const signedAgain=await call(auth+'login',{method:'POST',body:login});assert.equal(signedAgain.status,200);const secondCookie=signedAgain.headers.get('Set-Cookie').split(';')[0];
+  assert.equal((await call(auth+'password',{method:'POST',jwt:admin,body:{currentPassword:'wrong',newPassword,turnstileToken:'valid'}})).status,401);
+  assert.equal((await call(auth+'password',{method:'POST',jwt:admin,body:{currentPassword:password,newPassword,turnstileToken:'valid'}})).status,200);
+  assert.equal((await call('admin/orders',{jwt:admin})).status,401);assert.equal((await call('admin/orders',{jwt:secondCookie})).status,401);
+  assert.equal((await call(auth+'login',{method:'POST',body:login})).status,401);
+  const changed=await call(auth+'login',{method:'POST',body:{...login,password:newPassword}});assert.equal(changed.status,200);const changedCookie=changed.headers.get('Set-Cookie').split(';')[0];
+  assert.equal((await call(auth+'logout',{method:'POST',jwt:changedCookie,body:{}})).status,200);assert.equal((await call('admin/orders',{jwt:changedCookie})).status,401);
+  assert.equal((await call(auth+'login',{method:'POST',body:{...login,password:newPassword}})).status,429);
  }finally{globalThis.fetch=originalFetch;}
 });
