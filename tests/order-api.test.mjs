@@ -7,7 +7,7 @@ import {randomHex} from '../src/orderWorkflow.js';
 
 function database(){
  const sqlite=new DatabaseSync(':memory:');
- for(const path of ['0001_orders.sql','0002_order_history.sql','0003_quotes_and_actions.sql','0004_admin_auth.sql'])sqlite.exec(readFileSync(new URL('../migrations/'+path,import.meta.url),'utf8'));
+ for(const path of ['0001_orders.sql','0002_order_history.sql','0003_quotes_and_actions.sql','0004_admin_auth.sql','0005_business_workflow.sql'])sqlite.exec(readFileSync(new URL('../migrations/'+path,import.meta.url),'utf8'));
  const wrap=(sql,args=[])=>({
   bind:(...values)=>wrap(sql,values),
   first:async()=>sqlite.prepare(sql).get(...args)||null,
@@ -110,6 +110,47 @@ test('order lifecycle, authorisation, duplicate submissions, deposits, messages 
   assert.equal((await call('orders/'+id,{token})).status,404);
   assert.equal((await call('orders/'+id,{token:rotated.token})).status,200);
   const list=await (await call('admin/orders?status=__active',{jwt:admin})).json();assert.equal(list.orders.length,2);
+  // Large quote changes need explicit matching confirmation, including on direct API calls.
+  let row=(await (await call(path,{jwt:admin})).json()).order;
+  const costed={...amended,version:row.version,quote_pence:18020000,supplier_name:'Private supplier',supplier_reference:'Supplier-1',supplier_cost_pence:9000,event_date:'2027-01-15'};
+  assert.equal((await call(path,{method:'PATCH',jwt:admin,body:costed})).status,200);
+  row=(await (await call(path,{jwt:admin})).json()).order;
+  assert.equal((await call(path+'/publish-quote',{method:'POST',jwt:admin,body:{version:row.version}})).status,400);
+  assert.equal((await call(path+'/publish-quote',{method:'POST',jwt:admin,body:{version:row.version,confirmAmount:1}})).status,400);
+  assert.equal((await call(path+'/publish-quote',{method:'POST',jwt:admin,body:{version:row.version,confirmAmount:18020000}})).status,200);
+  row=(await (await call(path,{jwt:admin})).json()).order;
+  assert.equal((await call(path,{method:'PATCH',jwt:admin,body:{...costed,version:row.version,quote_pence:17500}})).status,200);
+  row=(await (await call(path,{jwt:admin})).json()).order;
+  assert.equal((await call(path+'/publish-quote',{method:'POST',jwt:admin,body:{version:row.version,confirmAmount:17500}})).status,200);
+  const cust=(await (await call('orders/'+id,{token:rotated.token})).json()).order;
+  assert.equal(cust.supplier_name,undefined);assert.equal(cust.supplier_cost_pence,undefined);assert.equal(cust.event_date,'2027-01-15');
+  const fin=await (await call('admin/financials',{jwt:admin})).json();assert.equal(fin.quoted,17500);assert.equal(fin.paid,7500);assert.equal(fin.outstanding,10000);assert.equal(fin.estimated_margin,8500);
+  assert.equal((await call('admin/financials',{token:rotated.token})).status,401);
+  const dates=await (await call('admin/agenda',{jwt:admin})).json();assert.equal(dates.orders[0].event_date,'2027-01-15');
+  const csv=await call('admin/export',{jwt:admin});assert.equal(csv.status,200);const csvText=await csv.text();assert.ok(csvText.includes('Private supplier'));assert.ok(!csvText.includes(rotated.token));assert.equal((await call('admin/export')).status,401);
+  row=(await (await call(path,{jwt:admin})).json()).order;
+  assert.equal((await call(path+'/publish-proof',{method:'POST',jwt:admin,body:{version:row.version,attachmentId:file.id}})).status,200);
+  row=(await (await call(path,{jwt:admin})).json()).order;
+  assert.equal((await call(path,{method:'PATCH',jwt:admin,body:{...costed,version:row.version,status:'Ordered / In production',quote_pence:17500}})).status,400);
+  assert.equal((await call('orders/'+id+'/approve-proof',{method:'POST',token:rotated.token,body:{revision:2}})).status,409);
+  assert.equal((await call('orders/'+id+'/approve-proof',{method:'POST',token:rotated.token,body:{revision:1}})).status,200);
+  row=(await (await call(path,{jwt:admin})).json()).order;
+  assert.equal((await call(path+'/publish-proof',{method:'POST',jwt:admin,body:{version:row.version,attachmentId:recoveredFile.id}})).status,200);
+  assert.equal((await call('orders/'+id+'/approve-proof',{method:'POST',token:rotated.token,body:{revision:1}})).status,409);
+  assert.equal((await call('orders/'+id+'/approve-proof',{method:'POST',token:rotated.token,body:{revision:2}})).status,200);
+  const proofView=await (await call('orders/'+id,{token:rotated.token})).json();assert.equal(proofView.proofs.length,2);assert.ok(proofView.proofs.every(p=>p.approved_at));
+  row=(await (await call(path,{jwt:admin})).json()).order;
+  assert.equal((await call(path,{method:'PATCH',jwt:admin,body:{...costed,version:row.version,status:'Ordered / In production',quote_pence:17500}})).status,200);
+  const repeat=await call(path+'/repeat',{method:'POST',jwt:admin,body:{}});assert.equal(repeat.status,201);const repeated=await repeat.json();
+  const copy=await (await call('admin/orders/'+repeated.id,{jwt:admin})).json();assert.equal(copy.order.status,'New enquiry');assert.equal(copy.order.published_quote_pence,null);assert.equal(copy.order.deposit_paid,0);assert.equal(copy.order.details['Estimated Total'],undefined);assert.equal(copy.attachments.length,0);
+  const fictional=await (await call('admin/orders',{method:'POST',jwt:admin,body:{name:'TEST - Delete',email:'test@example.com',title:'Test'}})).json();
+  const delPath='admin/orders/'+fictional.id;
+  assert.equal((await call(delPath,{method:'DELETE',jwt:admin,body:{confirm:fictional.id,version:0}})).status,403);
+  assert.equal((await call(delPath,{method:'DELETE',jwt:admin,body:{confirm:fictional.id,version:0},override:{...env,TEST_ORDER_DELETE_ENABLED:'true'}})).status,200);
+  assert.equal((await call(delPath,{jwt:admin})).status,404);
+  const usage=await env.DB.prepare('SELECT bytes FROM artwork_usage WHERE id=1').first();assert.equal(usage.bytes,png.length*2);
+  await env.DB.prepare('UPDATE artwork_usage SET bytes=1073741824 WHERE id=1').run();
+  assert.equal((await call('orders/'+id+'/files',{...uploadOptions,token:rotated.token,extra:{...uploadOptions.extra,'X-Upload-Id':crypto.randomUUID()}})).status,409);
   const signedAgain=await call(auth+'login',{method:'POST',body:login});assert.equal(signedAgain.status,200);const secondCookie=signedAgain.headers.get('Set-Cookie').split(';')[0];
   assert.equal((await call(auth+'password',{method:'POST',jwt:admin,body:{currentPassword:'wrong',newPassword,turnstileToken:'valid'}})).status,401);
   assert.equal((await call(auth+'password',{method:'POST',jwt:admin,body:{currentPassword:password,newPassword,turnstileToken:'valid'}})).status,200);
@@ -120,5 +161,12 @@ test('order lifecycle, authorisation, duplicate submissions, deposits, messages 
   const finalSession=await call(auth+'login',{method:'POST',body:{...login,password:newPassword}});assert.equal(finalSession.status,200);
   await env.DB.prepare('UPDATE admin_sessions SET expires_at=0').run();assert.equal((await call('admin/orders',{jwt:finalSession.headers.get('Set-Cookie').split(';')[0]})).status,401);
   assert.equal((await call(auth+'login',{method:'POST',body:{...login,password:newPassword}})).status,429);
+  await env.DB.prepare('DELETE FROM admin_login_limits').run();
+  const recoveryToken=randomHex(),recovery={username:'niomi',newPassword:password,recoveryToken,turnstileToken:'valid'},recoveryEnv={...env,ADMIN_RECOVERY_TOKEN:recoveryToken};
+  assert.equal((await call(auth+'recover',{method:'POST',body:recovery})).status,403);
+  assert.equal((await call(auth+'recover',{method:'POST',body:{...recovery,recoveryToken:randomHex()},override:recoveryEnv})).status,403);
+  assert.equal((await call(auth+'recover',{method:'POST',body:recovery,override:recoveryEnv})).status,200);
+  assert.equal((await call(auth+'recover',{method:'POST',body:recovery,override:recoveryEnv})).status,409);
+  assert.equal((await call(auth+'login',{method:'POST',body:login})).status,200);
  }finally{globalThis.fetch=originalFetch;}
 });
