@@ -57,7 +57,8 @@ async function createPublic(ctx){
 async function detail(env,o,admin){
  const db=env.DB,events=await q(db,'SELECT id,actor,kind,body,created_at FROM events WHERE order_id=? '+(admin?'':'AND visible=1 ')+'ORDER BY id DESC LIMIT 500',o.id).all(),attachments=await q(db,'SELECT id,name,mime,bytes,created_at FROM attachments WHERE order_id=? ORDER BY created_at',o.id).all();
  const proofs=await q(db,'SELECT p.revision,p.attachment_id,p.approved_at,p.created_at,a.name FROM design_proofs p JOIN attachments a ON a.id=p.attachment_id AND a.order_id=p.order_id WHERE p.order_id=? ORDER BY p.revision DESC',o.id).all();
- return json({order:admin?adminView(o):publicView(o),events:events.results.reverse(),attachments:attachments.results,proofs:proofs.results,uploadsEnabled:!!env.ARTWORK,testDeleteEnabled:admin&&env.TEST_ORDER_DELETE_ENABLED==='true'});
+ const invoice=admin?await q(db,'SELECT * FROM invoices WHERE order_id=?',o.id).first():null;
+ return json({order:admin?adminView(o):publicView(o),events:events.results.reverse(),attachments:attachments.results,proofs:proofs.results,uploadsEnabled:!!env.ARTWORK,testDeleteEnabled:admin&&env.TEST_ORDER_DELETE_ENABLED==='true',invoice,invoiceEnabled:admin&&env.NON_VAT_INVOICES_ENABLED==='true'});
 }
 async function upload(ctx,o,actor){
  const {env,request}=ctx,db=env.DB;if(!env.ARTWORK)fail(503,'Artwork storage is not configured.');if(FINISHED.includes(o.status))fail(409,'Order closed.');
@@ -140,6 +141,20 @@ async function approveProof(db,o,request){
  if(!result.meta.changes)fail(409,'Proof changed. Refresh the order.');
  return json({ok:true});
 }
+async function issueInvoice(ctx,o){
+ const {env,request}=ctx,db=env.DB,b=await body(request);
+ if(env.NON_VAT_INVOICES_ENABLED!=='true')fail(403,'Non-VAT invoices have not been enabled.');
+ if(b.nonVat!==true||b.version!==o.version)fail(409,'Confirm non-VAT status and refresh the order.');
+ if(!['Dispatched','Completed'].includes(o.status)||o.published_quote_pence==null||o.quote_accepted_revision!==o.quote_revision)fail(400,'A supplied order with an accepted published quote is required.');
+ const fields=['sellerName','sellerAddress','sellerContact','buyerName','buyerAddress','description','supplyDate'];
+ const v=Object.fromEntries(fields.map(k=>[k,clean(b[k],k==='description'?4000:500)]));
+ const today=new Date().toISOString().slice(0,10);
+ if(fields.some(k=>!v[k])||!validDate(v.supplyDate)||v.supplyDate>today)fail(400,'Complete all invoice details and enter the actual supply date.');
+ const existing=await q(db,'SELECT id FROM invoices WHERE order_id=?',o.id).first();if(existing)fail(409,'An invoice already exists. Use a separate correction process if necessary.');
+ const result=await q(db,"INSERT INTO invoices(order_id,quote_revision,seller_name,seller_address,seller_contact,buyer_name,buyer_address,description,supply_date,issue_date,total_pence,paid_pence) SELECT id,quote_revision,?,?,?,?,?,?,?,?,published_quote_pence,CASE WHEN deposit_paid=1 THEN deposit_pence ELSE 0 END+additional_paid_pence FROM orders WHERE id=? AND version=?",v.sellerName,v.sellerAddress,v.sellerContact,v.buyerName,v.buyerAddress,v.description,v.supplyDate,today,o.id,o.version).run();
+ if(!result.meta.changes)fail(409,'Order changed. Refresh before issuing.');
+ return json({invoice:await q(db,'SELECT * FROM invoices WHERE order_id=?',o.id).first()},201);
+}
 async function duplicateOrder(db,o,actor){
  const id=newId(),token=randomHex(),details=JSON.parse(o.details_json);
  for(const key of Object.keys(details))if(key==='Estimated Total'||key==='Note'||key.endsWith(' — Estimate'))delete details[key];
@@ -219,10 +234,11 @@ export async function onRequest(ctx){
    if(p[3]==='publish-quote'&&p.length===4&&m==='POST')return await publishQuote(db,o,request);
    if(p[3]==='publish-proof'&&p.length===4&&m==='POST')return await publishProof(ctx,o,actor);
    if(p[3]==='repeat'&&p.length===4&&m==='POST')return await duplicateOrder(db,o,actor);
+   if(p[3]==='invoice'&&p.length===4&&m==='POST')return await issueInvoice(ctx,o);
    if(p.length===3&&m==='DELETE'){
     if(env.TEST_ORDER_DELETE_ENABLED!=='true'||!o.customer_name.startsWith('TEST - ')||!(/@example\.com$/i.test(o.email)||!o.email))fail(403,'Only explicitly enabled fictional test orders can be deleted.');
     const b=await body(request);if(b.confirm!==o.id||b.version!==o.version)fail(409,'Confirm the exact current order reference.');
-    const deleted=await q(db,'DELETE FROM orders WHERE id=? AND version=? AND NOT EXISTS(SELECT 1 FROM attachments WHERE order_id=?)',o.id,o.version,o.id).run();
+    const deleted=await q(db,'DELETE FROM orders WHERE id=? AND version=? AND NOT EXISTS(SELECT 1 FROM attachments WHERE order_id=?) AND NOT EXISTS(SELECT 1 FROM invoices WHERE order_id=?)',o.id,o.version,o.id,o.id).run();
     if(!deleted.meta.changes)fail(409,'Order changed or has artwork. Developer cleanup is required.');return json({ok:true});
    }
    if(p[3]==='read'&&p.length===4&&m==='POST'){
