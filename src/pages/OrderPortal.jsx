@@ -147,32 +147,34 @@ function AdminDetail({id,origin,initialLink,back,onChanged,onRepeat}){
  {data.testDeleteEnabled&&o.customer_name.startsWith('TEST - ')&&<button className={secondary+' text-red-300 ml-2'} disabled={busy||dirty||data.attachments.length>0} onClick={async()=>{const confirm=window.prompt('Permanently delete this fictional order? Enter '+o.id);if(confirm!==o.id)return;setBusy(true);try{await orderApi(base,{method:'DELETE',body:{confirm,version:o.version}});back();}catch(e){setError(e.message);}finally{setBusy(false);}}}>Delete test order</button>}</section></div>;
 }
 function AdminAuth({onLogin,change=false,onCancel}){
- const [config,setConfig]=useState(null),[setup,setSetup]=useState(false),[username,setUsername]=useState(''),[password,setPassword]=useState(''),[current,setCurrent]=useState(''),[confirmation,setConfirmation]=useState(''),[setupToken,setSetupToken]=useState(''),[challenge,setChallenge]=useState(''),[resetKey,setReset]=useState(0),[busy,setBusy]=useState(false),[error,setError]=useState(''),[notice,setNotice]=useState('');
+ const [config,setConfig]=useState(null),[setup,setSetup]=useState(false),[recover,setRecover]=useState(false),[username,setUsername]=useState(''),[password,setPassword]=useState(''),[current,setCurrent]=useState(''),[confirmation,setConfirmation]=useState(''),[setupToken,setSetupToken]=useState(''),[challenge,setChallenge]=useState(''),[resetKey,setReset]=useState(0),[busy,setBusy]=useState(false),[error,setError]=useState(''),[notice,setNotice]=useState('');
  useEffect(()=>{orderApi('admin/auth/status').then(c=>{setConfig(c);if(!c.configured)setError('Administrator login is not configured yet.');}).catch(e=>setError(e.message));},[]);
  async function submit(e){
   e.preventDefault();setError('');setNotice('');
-  if((setup||change)&&password!==confirmation){setError('Passwords do not match.');return;}
+  if((setup||change||recover)&&password!==confirmation){setError('Passwords do not match.');return;}
   setBusy(true);
   try{
    if(change){await orderApi('admin/auth/password',{method:'POST',body:{currentPassword:current,newPassword:password,turnstileToken:challenge}});window.location.reload();return;}
-   if(setup){await orderApi('admin/auth/setup',{method:'POST',body:{username,password,setupToken,turnstileToken:challenge}});setSetup(false);setSetupToken('');setConfig(c=>({...c,setupAvailable:false}));setNotice('Administrator created. Sign in with your new password.');}
+   if(recover){await orderApi('admin/auth/recover',{method:'POST',body:{username,newPassword:password,recoveryToken:setupToken,turnstileToken:challenge}});setRecover(false);setSetupToken('');setNotice('Password recovered. Sign in using your new password.');}
+   else if(setup){await orderApi('admin/auth/setup',{method:'POST',body:{username,password,setupToken,turnstileToken:challenge}});setSetup(false);setSetupToken('');setConfig(c=>({...c,setupAvailable:false}));setNotice('Administrator created. Sign in with your new password.');}
    else{await orderApi('admin/auth/login',{method:'POST',body:{username,password,turnstileToken:challenge}});await onLogin();}
   }catch(e){setError(e.message);}finally{setPassword('');setCurrent('');setConfirmation('');setChallenge('');setReset(n=>n+1);setBusy(false);}
  }
  const fieldClass=input+' mt-1';
- return <section className={panel+' max-w-md mx-auto space-y-4'}><p className="text-brand text-xs font-bold uppercase tracking-widest">Business management portal</p><h2 className="font-black text-2xl">{change?'Change password':setup?'Create administrator':'Sign in'}</h2>
- <p className="text-zinc-400 text-sm">{change?'Changing your password signs you out on all devices.':setup?'One-time setup for the business owner. Use your private setup code and a password-manager-generated password of at least 20 characters.':'Sign in to manage your orders.'}</p>
+ return <section className={panel+' max-w-md mx-auto space-y-4'}><p className="text-brand text-xs font-bold uppercase tracking-widest">Business management portal</p><h2 className="font-black text-2xl">{change?'Change password':setup?'Create administrator':recover?'Recover password':'Sign in'}</h2>
+ <p className="text-zinc-400 text-sm">{change?'Changing your password signs you out on all devices.':setup?'One-time setup for the business owner. Use your private setup code and a password-manager-generated password of at least 20 characters.':recover?'Ask your website administrator for a temporary recovery code. No email or automatic reset is sent.':'Sign in to manage your orders.'}</p>
  <form className="space-y-4" onSubmit={submit}>
  {!change&&<Field title="Username"><input className={fieldClass} value={username} onChange={e=>setUsername(e.target.value)} autoComplete="username" autoCapitalize="none" spellCheck={false} required maxLength={40}/></Field>}
- {setup&&<Field title="Private setup code"><input className={fieldClass} type="password" value={setupToken} onChange={e=>setSetupToken(e.target.value)} autoComplete="off" required/></Field>}
+ {(setup||recover)&&<Field title={recover?'Private recovery code':'Private setup code'}><input className={fieldClass} type="password" value={setupToken} onChange={e=>setSetupToken(e.target.value)} autoComplete="off" required/></Field>}
  {change&&<Field title="Current password"><input className={fieldClass} type="password" value={current} onChange={e=>setCurrent(e.target.value)} autoComplete="current-password" required maxLength={128}/></Field>}
- <Field title={change?'New password':'Password'}><input className={fieldClass} type="password" value={password} onChange={e=>setPassword(e.target.value)} autoComplete={setup||change?'new-password':'current-password'} required minLength={setup||change?20:undefined} maxLength={128}/></Field>
- {(setup||change)&&<Field title="Confirm new password"><input className={fieldClass} type="password" value={confirmation} onChange={e=>setConfirmation(e.target.value)} autoComplete="new-password" required minLength={20} maxLength={128}/></Field>}
+ <Field title={change?'New password':'Password'}><input className={fieldClass} type="password" value={password} onChange={e=>setPassword(e.target.value)} autoComplete={setup||change||recover?'new-password':'current-password'} required minLength={setup||change||recover?20:undefined} maxLength={128}/></Field>
+ {(setup||change||recover)&&<Field title="Confirm new password"><input className={fieldClass} type="password" value={confirmation} onChange={e=>setConfirmation(e.target.value)} autoComplete="new-password" required minLength={20} maxLength={128}/></Field>}
  <OrderSecurity submission={{config:config?.configured?{enabled:true,siteKey:config.siteKey}:null,setChallenge,resetKey,error}}/>
  {notice&&<p role="status" className="text-green-300 text-sm">{notice}</p>}
- <button className={primary+' w-full'} disabled={busy||!config?.configured||!challenge}>{busy?'Please wait…':change?'Save new password':setup?'Create account':'Sign in'}</button>
+ <button className={primary+' w-full'} disabled={busy||!config?.configured||!challenge}>{busy?'Please wait…':change?'Save new password':setup?'Create account':recover?'Recover password':'Sign in'}</button>
  </form>
- {!change&&config?.setupAvailable&&<button className={secondary+' w-full'} disabled={busy} onClick={()=>{setSetup(v=>!v);setError('');setPassword('');setConfirmation('');setChallenge('');setReset(n=>n+1);}}>{setup?'Back to sign in':'First-time administrator setup'}</button>}
+ {!change&&!recover&&config?.setupAvailable&&<button className={secondary+' w-full'} disabled={busy} onClick={()=>{setSetup(v=>!v);setError('');setPassword('');setConfirmation('');setChallenge('');setReset(n=>n+1);}}>{setup?'Back to sign in':'First-time administrator setup'}</button>}
+ {!change&&!setup&&config?.configured&&<button className={secondary+' w-full'} disabled={busy} onClick={()=>{setRecover(v=>!v);setError('');setSetupToken('');setPassword('');setConfirmation('');setChallenge('');setReset(n=>n+1);}}>{recover?'Back to sign in':'Forgot password?'}</button>}
  {change&&<button className={secondary+' w-full'} disabled={busy} onClick={onCancel}>Cancel</button>}
  </section>;
 }
