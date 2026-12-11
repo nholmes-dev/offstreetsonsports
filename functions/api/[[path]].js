@@ -1,4 +1,4 @@
-import {adminIdentity,authStatus,setupAdmin,loginAdmin,logoutAdmin,changeAdminPassword,clearCookie,AuthError} from '../_lib/access.js';
+import {adminIdentity,authStatus,setupAdmin,loginAdmin,logoutAdmin,changeAdminPassword,recoverAdmin,clearCookie,AuthError} from '../_lib/access.js';
 import {STAGES,FINISHED,DEPOSIT_REQUIRED,validReference,validToken,randomHex} from '../../src/orderWorkflow.js';
 const headers={'Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer'};
 const json=(data,status=200,extra={})=>Response.json(data,{status,headers:{...headers,...extra}});
@@ -182,10 +182,11 @@ export async function onRequest(ctx){
    if(p[1]==='auth'&&p.length===3){
     if(p[2]==='status'&&m==='GET')return json({...await authStatus(env),siteKey:env.TURNSTILE_SITE_KEY||null});
     if(p[2]==='logout'&&m==='POST'){await logoutAdmin(request,env);return json({ok:true},200,{'Set-Cookie':clearCookie()});}
-    if(m==='POST'&&['setup','login','password'].includes(p[2])){
+    if(m==='POST'&&['setup','login','password','recover'].includes(p[2])){
      const b=await body(request),challenge=()=>turnstile(request,env,b.turnstileToken);
      if(p[2]==='setup')return json(await setupAdmin(request,env,b,challenge),201);
      if(p[2]==='login'){const result=await loginAdmin(request,env,b,challenge);return json({username:result.username},200,{'Set-Cookie':result.setCookie});}
+     if(p[2]==='recover'){await recoverAdmin(request,env,b,challenge);return json({ok:true},200,{'Set-Cookie':clearCookie()});}
      await changeAdminPassword(request,env,b,challenge);return json({ok:true},200,{'Set-Cookie':clearCookie()});
     }
     fail(404,'Not found.');
