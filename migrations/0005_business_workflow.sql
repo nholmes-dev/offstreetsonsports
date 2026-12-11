@@ -25,3 +25,11 @@ CREATE TRIGGER IF NOT EXISTS artwork_added AFTER INSERT ON attachments
 BEGIN UPDATE artwork_usage SET bytes=bytes+NEW.bytes WHERE id=1; END;
 CREATE TRIGGER IF NOT EXISTS artwork_removed AFTER DELETE ON attachments
 BEGIN UPDATE artwork_usage SET bytes=bytes-OLD.bytes WHERE id=1; END;
+CREATE TRIGGER IF NOT EXISTS design_published AFTER INSERT ON design_proofs
+BEGIN INSERT INTO events(order_id,actor,kind,body,visible) VALUES(NEW.order_id,'Off Streets On Sports','Design published','Design proof revision '||NEW.revision||' is ready to review',1); END;
+CREATE TRIGGER IF NOT EXISTS design_approved AFTER UPDATE OF approved_at ON design_proofs
+WHEN OLD.approved_at IS NULL AND NEW.approved_at IS NOT NULL
+BEGIN
+ INSERT INTO events(order_id,actor,kind,body,visible) VALUES(NEW.order_id,'Customer','Design approved','Approved design proof revision '||NEW.revision,1);
+ UPDATE orders SET version=version+1,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=NEW.order_id;
+END;
