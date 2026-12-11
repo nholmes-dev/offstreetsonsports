@@ -102,6 +102,7 @@ async function publishQuote(db,o,request){
  if(b.version!==o.version)fail(409,'Order changed. Refresh before publishing.');
  if(o.quote_pence==null)fail(400,'Save an actual quote first.');
  if(o.published_quote_pence===o.quote_pence)fail(409,'This quote has already been published.');
+ if(await q(db,'SELECT id FROM invoices WHERE order_id=?',o.id).first())fail(409,'An invoice has been issued. Use a separate invoice correction process before revising the price.');
  if(quoteWarning(o)&&b.confirmAmount!==o.quote_pence)fail(400,'Unusually large quote or price change. Confirm the exact amount before publishing.');
  const stage=['New enquiry','Awaiting information','Quote sent','Awaiting deposit'].includes(o.status)?'Quote sent':o.status;
  const result=await q(db,"UPDATE orders SET published_quote_pence=quote_pence,quote_revision=quote_revision+1,quote_accepted_revision=NULL,status=?,version=version+1,updated_at="+now+" WHERE id=? AND version=?",stage,o.id,o.version).run();
