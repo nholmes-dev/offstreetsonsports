@@ -105,7 +105,7 @@ async function publishQuote(db,o,request){
  if(await q(db,'SELECT id FROM invoices WHERE order_id=?',o.id).first())fail(409,'An invoice has been issued. Use a separate invoice correction process before revising the price.');
  if(quoteWarning(o)&&b.confirmAmount!==o.quote_pence)fail(400,'Unusually large quote or price change. Confirm the exact amount before publishing.');
  const stage=['New enquiry','Awaiting information','Quote sent','Awaiting deposit'].includes(o.status)?'Quote sent':o.status;
- const result=await q(db,"UPDATE orders SET published_quote_pence=quote_pence,quote_revision=quote_revision+1,quote_accepted_revision=NULL,status=?,version=version+1,updated_at="+now+" WHERE id=? AND version=?",stage,o.id,o.version).run();
+ const result=await q(db,"UPDATE orders SET published_quote_pence=quote_pence,quote_revision=quote_revision+1,quote_accepted_revision=NULL,status=?,version=version+1,updated_at="+now+" WHERE id=? AND version=? AND NOT EXISTS(SELECT 1 FROM invoices WHERE order_id=orders.id)",stage,o.id,o.version).run();
  if(!result.meta.changes)fail(409,'Order changed. Refresh before publishing.');
  return json({ok:true});
 }
