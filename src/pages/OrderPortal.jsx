@@ -1,6 +1,6 @@
 import {useState,useEffect,useCallback} from 'react';
 import {Link,useParams} from 'react-router-dom';
-import {orderApi} from '../components/OrderSubmission';
+import {orderApi,OrderSecurity} from '../components/OrderSubmission';
 import {STAGES,FINISHED,orderLink,pounds,validToken} from '../orderWorkflow';
 
 const panel='rounded-xl border border-zinc-800 bg-zinc-900 p-4 sm:p-6';
@@ -15,7 +15,7 @@ function Shell({children,admin=false,identity}){
  return <div className="min-h-screen bg-zinc-950 text-white font-sans">
   <header className="border-b border-zinc-800"><div className="max-w-7xl mx-auto p-4 sm:p-6 flex flex-wrap gap-4 items-center justify-between">
    <div><p className="text-brand font-black uppercase tracking-widest text-xs">Off Streets On Sports</p><h1 className="font-black uppercase text-2xl sm:text-3xl">{admin?'Order management':'Your order'}</h1></div>
-   {admin?<div className="text-right text-xs text-zinc-400">{identity?.email}<div><a href="/cdn-cgi/access/logout" className="text-brand">Sign out</a></div></div>:<Link to="/" className={secondary}>Main website</Link>}
+   {admin?<div className="text-right text-xs text-zinc-400">{identity?.username}{identity&&<div><button className="text-brand" onClick={async()=>{try{await orderApi('admin/auth/logout',{method:'POST',body:{}});window.location.reload();}catch(e){window.alert(e.message);}}}>Sign out</button></div>}</div>:<Link to="/" className={secondary}>Main website</Link>}
   </div></header><main className="max-w-7xl mx-auto p-4 sm:p-6 space-y-5">{children}</main>
  </div>;
 }
@@ -102,15 +102,48 @@ function AdminDetail({id,origin,initialLink,back,onChanged}){
  {!dirty&&<section className={panel+' flex flex-wrap gap-3 justify-between items-center'}><p className="text-sm text-zinc-300">Mark the displayed customer messages, artwork and quote activity as read.</p><button className={secondary} disabled={busy||!data.events.length} onClick={async()=>{setBusy(true);try{await orderApi(base+'/read',{method:'POST',body:{eventId:Math.max(...data.events.map(e=>e.id))}});await reload();onChanged();setSaved('Activity marked as read.');}catch(e){setError(e.message);}finally{setBusy(false);}}}>Mark activity read</button></section>}
  {dirty?<p className="text-zinc-400 text-sm">Save changes to unlock messages and artwork.</p>:<Activity data={data} base={base} admin reload={async()=>{await reload();onChanged();}}/>}<Answers details={o.details}/></div>;
 }
+function AdminAuth({onLogin,change=false,onCancel}){
+ const [config,setConfig]=useState(null),[setup,setSetup]=useState(false),[username,setUsername]=useState(''),[password,setPassword]=useState(''),[current,setCurrent]=useState(''),[confirmation,setConfirmation]=useState(''),[setupToken,setSetupToken]=useState(''),[challenge,setChallenge]=useState(''),[resetKey,setReset]=useState(0),[busy,setBusy]=useState(false),[error,setError]=useState(''),[notice,setNotice]=useState('');
+ useEffect(()=>{orderApi('admin/auth/status').then(c=>{setConfig(c);if(!c.configured)setError('Administrator login is not configured yet.');}).catch(e=>setError(e.message));},[]);
+ async function submit(e){
+  e.preventDefault();setError('');setNotice('');
+  if((setup||change)&&password!==confirmation){setError('Passwords do not match.');return;}
+  setBusy(true);
+  try{
+   if(change){await orderApi('admin/auth/password',{method:'POST',body:{currentPassword:current,newPassword:password,turnstileToken:challenge}});window.location.reload();return;}
+   if(setup){await orderApi('admin/auth/setup',{method:'POST',body:{username,password,setupToken,turnstileToken:challenge}});setSetup(false);setSetupToken('');setConfig(c=>({...c,setupAvailable:false}));setNotice('Administrator created. Sign in with your new password.');}
+   else{await orderApi('admin/auth/login',{method:'POST',body:{username,password,turnstileToken:challenge}});await onLogin();}
+  }catch(e){setError(e.message);}finally{setPassword('');setCurrent('');setConfirmation('');setChallenge('');setReset(n=>n+1);setBusy(false);}
+ }
+ const fieldClass=input+' mt-1';
+ return <section className={panel+' max-w-md mx-auto space-y-4'}><p className="text-brand text-xs font-bold uppercase tracking-widest">Business management portal</p><h2 className="font-black text-2xl">{change?'Change password':setup?'Create administrator':'Sign in'}</h2>
+ <p className="text-zinc-400 text-sm">{change?'Changing your password signs you out on all devices.':setup?'One-time setup for the business owner. Use your private setup code and a password-manager-generated password of at least 20 characters.':'Sign in to manage your orders.'}</p>
+ <form className="space-y-4" onSubmit={submit}>
+ {!change&&<Field title="Username"><input className={fieldClass} value={username} onChange={e=>setUsername(e.target.value)} autoComplete="username" autoCapitalize="none" spellCheck={false} required maxLength={40}/></Field>}
+ {setup&&<Field title="Private setup code"><input className={fieldClass} type="password" value={setupToken} onChange={e=>setSetupToken(e.target.value)} autoComplete="off" required/></Field>}
+ {change&&<Field title="Current password"><input className={fieldClass} type="password" value={current} onChange={e=>setCurrent(e.target.value)} autoComplete="current-password" required maxLength={128}/></Field>}
+ <Field title={change?'New password':'Password'}><input className={fieldClass} type="password" value={password} onChange={e=>setPassword(e.target.value)} autoComplete={setup||change?'new-password':'current-password'} required minLength={setup||change?20:undefined} maxLength={128}/></Field>
+ {(setup||change)&&<Field title="Confirm new password"><input className={fieldClass} type="password" value={confirmation} onChange={e=>setConfirmation(e.target.value)} autoComplete="new-password" required minLength={20} maxLength={128}/></Field>}
+ <OrderSecurity submission={{config:config?.configured?{enabled:true,siteKey:config.siteKey}:null,setChallenge,resetKey,error}}/>
+ {notice&&<p role="status" className="text-green-300 text-sm">{notice}</p>}
+ <button className={primary+' w-full'} disabled={busy||!config?.configured||!challenge}>{busy?'Please wait…':change?'Save new password':setup?'Create account':'Sign in'}</button>
+ </form>
+ {!change&&config?.setupAvailable&&<button className={secondary+' w-full'} disabled={busy} onClick={()=>{setSetup(v=>!v);setError('');setPassword('');setConfirmation('');setChallenge('');setReset(n=>n+1);}}>{setup?'Back to sign in':'First-time administrator setup'}</button>}
+ {change&&<button className={secondary+' w-full'} disabled={busy} onClick={onCancel}>Cancel</button>}
+ </section>;
+}
 export function AdminDashboard(){
  const [identity,setIdentity]=useState(null),[data,setData]=useState(null),[error,setError]=useState(''),[search,setSearch]=useState(''),[filter,setFilter]=useState(''),[page,setPage]=useState(0),[selected,setSelected]=useState(null),[link,setLink]=useState(''),[manual,setManual]=useState(false),[refresh,setRefresh]=useState(0);
- useEffect(()=>{orderApi('admin/me').then(setIdentity).catch(e=>setError(e.message));},[]);
+ const [checking,setChecking]=useState(true),[changing,setChanging]=useState(false);
+ useEffect(()=>{orderApi('admin/me').then(setIdentity).catch(()=>{}).finally(()=>setChecking(false));},[]);
  useEffect(()=>{if(!identity)return;let active=true;const t=setTimeout(()=>{orderApi('admin/orders?'+new URLSearchParams({q:search,status:filter,page:String(page)})).then(d=>{if(active){setData(d);setError('');}}).catch(e=>{if(active)setError(e.message);});},200);return()=>{active=false;clearTimeout(t);};},[identity,search,filter,page,refresh]);
- if(!identity)return <Shell admin><section className={panel}><h2 className="font-black text-xl">Secure owner sign-in</h2><p className="text-zinc-400 mt-2">{error||'Checking access…'}</p><p className="text-sm text-zinc-500 mt-2">Access is managed by Cloudflare. If this is the preview, configure the Access application and database first.</p><button className={secondary+' mt-4'} onClick={()=>location.reload()}>Reload / sign in</button></section></Shell>;
+ if(checking)return <Shell admin><p className={panel}>Checking sign-in…</p></Shell>;
+ if(!identity)return <Shell admin><AdminAuth onLogin={async()=>{setIdentity(await orderApi('admin/me'));setError('');}}/></Shell>;
+ if(changing)return <Shell admin identity={identity}><AdminAuth change onCancel={()=>setChanging(false)}/></Shell>;
  const select=id=>{setLink('');setSelected(id);setManual(false);};
  const count=s=>data?.stats.find(x=>x.status===s)?.count||0;
  const active=(data?.stats||[]).filter(x=>!FINISHED.includes(x.status)).reduce((n,x)=>n+x.count,0);
- return <Shell admin identity={identity}>{selected?<AdminDetail key={selected} id={selected} origin={identity.publicOrigin} initialLink={link} back={()=>{setSelected(null);setRefresh(n=>n+1);}} onChanged={()=>setRefresh(n=>n+1)}/>:<>
+ return <Shell admin identity={identity}>{!selected&&<div className="flex justify-end"><button className={secondary} onClick={()=>setChanging(true)}>Change password</button></div>}{selected?<AdminDetail key={selected} id={selected} origin={identity.publicOrigin} initialLink={link} back={()=>{setSelected(null);setRefresh(n=>n+1);}} onChanged={()=>setRefresh(n=>n+1)}/>:<>
  <div className="flex flex-wrap justify-between items-center gap-3"><div><h2 className="text-2xl font-black">Order overview</h2><p className="text-sm text-zinc-400">Manage all enquiries, designs and orders in one place.</p></div><button className={primary} onClick={()=>setManual(m=>!m)}>{manual?'Close form':'+ Add order'}</button></div>
  <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">{[['New enquiries',count('New enquiry'),'New enquiry'],['Active orders',active,'__active'],['Awaiting information',count('Awaiting information'),'Awaiting information'],['Awaiting deposit',count('Awaiting deposit'),'Awaiting deposit']].map(([label,n,s])=><button key={label} onClick={()=>{setFilter(s);setPage(0);}} className={panel+' text-left hover:border-brand'}><p className="text-xs uppercase font-bold text-zinc-400">{label}</p><p className="text-3xl font-black text-brand mt-2">{data?n:'—'}</p></button>)}</div>
  <section className={panel}><h2 className="text-lg font-black uppercase mb-3">Needs attention</h2><div className="grid grid-cols-1 sm:grid-cols-3 gap-3">{[['Follow-ups due',data?.attention?.followups,'__followup'],['Unread customer activity',data?.attention?.unread,'__unread'],['Deadlines within 7 days / overdue',data?.attention?.deadlines,'__deadline']].map(([label,n,s])=><button key={s} className="rounded-lg border border-zinc-700 bg-zinc-950 text-left p-3 hover:border-brand" onClick={()=>{setFilter(s);setPage(0);}}><p className="text-xs font-bold text-zinc-400">{label}</p><p className="text-2xl font-black text-brand">{n??'—'}</p></button>)}</div></section>
