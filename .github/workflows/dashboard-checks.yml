@@ -1,0 +1,27 @@
+name: Dashboard checks
+on:
+  push:
+    branches: [dashboard]
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - run: node --test tests/order-api.test.mjs
+      - name: Dependency security review (report only)
+        run: |
+          npm audit --omit=dev --json > /tmp/oss-audit-runtime.json || true
+          npm audit --json > /tmp/oss-audit-all.json || true
+          node -e "for(const name of ['runtime','all']){const r=require('/tmp/oss-audit-'+name+'.json');console.log(name,JSON.stringify(r.metadata?.vulnerabilities||r.error));for(const [pkg,v] of Object.entries(r.vulnerabilities||{}))console.log(JSON.stringify({pkg,severity:v.severity,range:v.range,fix:v.fixAvailable,via:v.via.map(x=>typeof x==='string'?x:{title:x.title,url:x.url,range:x.range})}));}"
+      - name: Fail on known moderate or higher dependency advisories
+        run: npm audit --audit-level=moderate

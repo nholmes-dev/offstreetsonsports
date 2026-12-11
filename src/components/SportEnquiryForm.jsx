@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { useOrderSubmission, OrderSecurity, OrderReceipt, SubmissionArtwork } from './OrderSubmission';
 import { motion } from 'framer-motion';
 import { CheckCircle, Send } from 'lucide-react';
 
@@ -47,6 +48,7 @@ export default function SportEnquiryForm({ sport }) {
   });
   const [status, setStatus] = useState('idle');
   const [termsAccepted, setTermsAccepted] = useState(false);
+  const submission = useOrderSubmission();
 
   const set = (k, v) => setForm(p => ({ ...p, [k]: v }));
 
@@ -65,17 +67,8 @@ export default function SportEnquiryForm({ sport }) {
     };
     sportFields.forEach(f => { if (form[f.id]) payload[f.label] = form[f.id]; });
 
-    try {
-      const res = await fetch('https://formspree.io/f/xkolebrp', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-        body: JSON.stringify(payload),
-      });
-      const data = await res.json();
-      data.ok ? setStatus('success') : setStatus('error');
-    } catch {
-      setStatus('error');
-    }
+    const ok = await submission.submit(payload, 'Sports enquiry', termsAccepted);
+    setStatus(ok ? 'success' : 'error');
   };
 
   if (status === 'success') {
@@ -84,7 +77,8 @@ export default function SportEnquiryForm({ sport }) {
         <CheckCircle className="text-brand w-16 h-16 mx-auto mb-4" />
         <h3 className="text-2xl font-black uppercase mb-2">Enquiry Sent!</h3>
         <p className="text-zinc-400 mb-1">Thanks, {form.fullName.split(' ')[0]}! I'll be in touch shortly.</p>
-        <p className="text-zinc-500 text-sm">Don't forget to email any logos or artwork to <span className="text-brand">offstreetsonsports@gmail.com</span></p>
+        <OrderReceipt receipt={submission.receipt} />
+        <p className="text-zinc-500 text-sm mt-4">You can also email logos or artwork to <span className="text-brand">offstreetsonsports@gmail.com</span></p>
       </div>
     );
   }
@@ -180,13 +174,15 @@ export default function SportEnquiryForm({ sport }) {
         </p>
       )}
 
+      <SubmissionArtwork submission={submission} disabled={status === 'submitting'} />
+                <OrderSecurity submission={submission} />
       <button
         onClick={handleSubmit}
-        disabled={!isValid || !termsAccepted || status === 'submitting'}
+        disabled={!isValid || !termsAccepted || status === 'submitting' || !submission.ready}
         className="w-full bg-brand text-black font-black uppercase tracking-wide py-4 rounded-lg text-lg hover:bg-[#c99338] transition-all disabled:opacity-40 disabled:cursor-not-allowed flex items-center justify-center gap-2 shadow-[0_0_20px_rgba(182,131,50,0.3)]"
       >
         <Send size={18} />
-        {status === 'submitting' ? 'Sending...' : 'Send Enquiry'}
+        {status === 'submitting' ? (submission.progress || 'Sending...') : 'Send Enquiry'}
       </button>
       <p className="text-center text-zinc-600 text-xs">We'll get back to you within 24 hours.</p>
     </div>

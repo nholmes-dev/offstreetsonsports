@@ -29,7 +29,7 @@ const sections = [
   {
     number: '04',
     title: 'How Your Data Is Stored',
-    content: `Enquiry forms on this website are processed via Formspree, a third-party form service. Your submission is transmitted securely to my email. Formspree's privacy policy governs how form data is processed in transit.\n\nI retain your order details for a reasonable period to fulfil your order and handle any follow-up queries. You may request deletion of your data at any time.`
+    content: `Enquiry forms may be stored in a private order management database hosted by Cloudflare, with email notifications processed via Formspree. I use order information, messages and uploaded artwork to manage your enquiry and fulfil your order. Private order links allow access without a customer account; keep your link confidential. Cloudflare Turnstile helps protect forms from spam. Formspree and Cloudflare process data on my behalf.\n\nI retain your order details for a reasonable period to fulfil your order and handle any follow-up queries. You may request deletion of your data at any time.`
   },
   {
     number: '05',

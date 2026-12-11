@@ -1,4 +1,5 @@
 import { useState, useEffect, useRef } from 'react';
+import { useOrderSubmission, OrderSecurity, OrderReceipt, SubmissionArtwork } from '../components/OrderSubmission';
 import { motion, AnimatePresence } from 'framer-motion';
 import { ChevronRight, ChevronLeft, CheckCircle, Calculator, Plus, Trash2, User, Info, Mail, Sparkles } from 'lucide-react';
 
@@ -185,6 +186,7 @@ export default function Customise() {
   const [cart, setCart]               = useState([]);
   const [currentItem, setCurrentItem] = useState(emptyItem);
   const formRef = useRef(null);
+  const submission = useOrderSubmission();
 
   const nextStep = () => setStep((p) => p + 1);
   const prevStep = () => setStep((p) => p - 1);
@@ -276,17 +278,8 @@ export default function Customise() {
 
   const handleSubmit = async () => {
     setStatus('submitting');
-    try {
-      const res = await fetch('https://formspree.io/f/xkolebrp', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-        body: JSON.stringify(buildSubmissionPayload()),
-      });
-      const data = await res.json();
-      data.ok ? setStatus('success') : setStatus('error');
-    } catch {
-      setStatus('error');
-    }
+    const ok = await submission.submit(buildSubmissionPayload(), 'Kit builder', termsAccepted);
+    setStatus(ok ? 'success' : 'error');
   };
 
   const setBundle = (part, field, value) =>
@@ -311,7 +304,7 @@ export default function Customise() {
     return (
       <div className="max-w-2xl mx-auto p-6 text-center flex flex-col items-center justify-center min-h-[60vh]">
         <h2 className="text-4xl font-black uppercase mb-4">Something Went Wrong</h2>
-        <p className="text-zinc-400 mb-4">Your request couldn't be submitted. Please try again or email us directly.</p>
+        <p className="text-zinc-400 mb-4">{submission.error || "Your request couldn't be submitted. Please try again or email us directly."}</p>
         <a href="mailto:offstreetsonsports@gmail.com" className="text-brand font-bold text-lg hover:underline mb-8">offstreetsonsports@gmail.com</a>
         <button onClick={() => setStatus('idle')} className="bg-brand text-black px-6 py-3 rounded-lg font-bold hover:bg-[#c99338] transition-colors">Try Again</button>
       </div>
@@ -325,8 +318,9 @@ export default function Customise() {
         <CheckCircle className="text-brand w-24 h-24 mx-auto mb-6" />
         <h2 className="text-4xl font-black uppercase mb-4">Request Sent!</h2>
         <p className="text-zinc-400 mb-2">Thanks, {customerInfo.fullName.split(' ')[0]}! I'll review your specs and be in touch shortly.</p>
-        <p className="text-zinc-500 text-sm">
-          Don't forget to email any logos or artwork to{' '}
+        <OrderReceipt receipt={submission.receipt} />
+        <p className="text-zinc-500 text-sm mt-4">
+          You can also email logos or artwork to{' '}
           <a href="mailto:offstreetsonsports@gmail.com" className="text-brand font-bold hover:underline">offstreetsonsports@gmail.com</a>
         </p>
       </div>
@@ -751,8 +745,10 @@ export default function Customise() {
                     <a href="/privacy" target="_blank" rel="noreferrer" className="text-brand hover:underline font-bold">Privacy Policy</a>
                   </span>
                 </label>
-                <button onClick={handleSubmit} disabled={status === 'submitting' || !termsAccepted} className="bg-white text-black px-10 py-4 rounded-lg font-black hover:bg-zinc-200 uppercase tracking-wide disabled:opacity-50 disabled:cursor-not-allowed text-lg w-full sm:w-auto transition-all">
-                  {status === 'submitting' ? 'Sending...' : 'Submit Request'}
+                <SubmissionArtwork submission={submission} disabled={status === 'submitting'} />
+                <OrderSecurity submission={submission} />
+                <button onClick={handleSubmit} disabled={status === 'submitting' || !termsAccepted || !submission.ready} className="bg-white text-black px-10 py-4 rounded-lg font-black hover:bg-zinc-200 uppercase tracking-wide disabled:opacity-50 disabled:cursor-not-allowed text-lg w-full sm:w-auto transition-all">
+                  {status === 'submitting' ? (submission.progress || 'Sending...') : 'Submit Request'}
                 </button>
               </div>
             </motion.div>
