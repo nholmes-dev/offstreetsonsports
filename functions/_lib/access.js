@@ -94,3 +94,24 @@ export async function changeAdminPassword(request,env,b,challenge){
  await q(env.DB,'DELETE FROM admin_sessions WHERE username=?',user.username).run();
  await audit(env,user.username,'Password changed');
 }
+
+// Recovery is only enabled by a trusted Cloudflare administrator temporarily.
+// Consumption and credential change are atomic; a reused recovery code cannot work.
+export async function recoverAdmin(request,env,b,challenge){
+ if(!authConfigured(env)||!validSecret(env.ADMIN_RECOVERY_TOKEN))fail(403,'Password recovery is not enabled. Contact your website administrator.');
+ const username=usernameOf(b.username);
+ if(!validUsername(username)||!validPassword(b.newPassword))fail(400,'Enter your username and a strong new password of 20–128 characters.');
+ await challenge();await throttle(env,request,username);
+ if(!validSecret(b.recoveryToken)||!(await equals(env,await mac(env,'recovery:'+env.ADMIN_RECOVERY_TOKEN),'recovery:'+b.recoveryToken)))fail(403,'Invalid recovery code.');
+ const user=await q(env.DB,'SELECT * FROM admin_users WHERE username=?',username).first();
+ if(!user)fail(403,'Invalid recovery details.');
+ const tokenHash=await digest(env.ADMIN_RECOVERY_TOKEN),salt=randomHex(16),hash=await passwordHash(env,b.newPassword,salt);
+ try{
+ await env.DB.batch([
+  q(env.DB,'INSERT INTO admin_recovery_used(token_hash,used_at) VALUES(?,?)',tokenHash,stamp()),
+  q(env.DB,'UPDATE admin_users SET salt=?,password_hash=?,credential_version=credential_version+1 WHERE username=?',salt,hash,username),
+  q(env.DB,'DELETE FROM admin_sessions WHERE username=?',username),
+  q(env.DB,'INSERT INTO admin_auth_events(username,kind,created_at) VALUES(?,?,?)',username,'Password recovered',stamp())
+ ]);
+ }catch{fail(409,'Recovery code already used or recovery failed. Contact your website administrator.');}
+}
