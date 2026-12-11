@@ -82,10 +82,7 @@ async function update(db,o,b,actor){
  if(due&&!/^\d{4}-\d{2}-\d{2}$/.test(due))fail(400,'Invalid date.');
  const result=await q(db,"UPDATE orders SET status=?,deposit_paid=?,quote_pence=?,deposit_pence=?,due_date=?,tracking=?,notes=?,version=version+1,updated_at="+now+" WHERE id=? AND version=?",b.status,+b.deposit_paid,quote,deposit,due,clean(b.tracking,500),clean(b.notes,10000),o.id,o.version).run();
  if(!result.meta.changes)fail(409,'Order changed. Refresh before saving.');
- const events=[event(db,o.id,actor,'Updated','Order details updated')];
- if(b.status!==o.status)events.push(event(db,o.id,'Off Streets On Sports','Status',b.status,1));
- if(+b.deposit_paid!==o.deposit_paid)events.push(event(db,o.id,'Off Streets On Sports','Deposit',b.deposit_paid?'Deposit marked paid':'Deposit marked unpaid',1));
- await db.batch(events);return json({order:adminView(await get(db,o.id))});
+ await event(db,o.id,actor,'Updated','Order details updated').run();return json({order:adminView(await get(db,o.id))});
 }
 async function message(db,o,request,actor){
  if(actor==='Customer'&&FINISHED.includes(o.status))fail(409,'Order closed.');
@@ -98,7 +95,7 @@ export async function onRequest(ctx){
  try{
   if(m!=='GET'&&request.headers.get('Origin')!==url.origin)fail(403,'Invalid request origin.');
   const enabled=env.ORDER_SYSTEM_ENABLED==='true';
-  if(p[0]==='config'&&p.length===1&&m==='GET')return json({enabled,siteKey:enabled?env.TURNSTILE_SITE_KEY||null:null});
+  if(p[0]==='config'&&p.length===1&&m==='GET'){if(enabled&&(!env.DB||!env.TURNSTILE_SITE_KEY||!env.TURNSTILE_SECRET))fail(503,'Order service configuration incomplete.');return json({enabled,siteKey:enabled?env.TURNSTILE_SITE_KEY:null});}
   if(!enabled||!env.DB)fail(503,'Order management is not configured.');
   const db=env.DB;
   if(p[0]==='enquiries'&&p.length===1&&m==='POST')return await createPublic(ctx);
@@ -108,7 +105,7 @@ export async function onRequest(ctx){
    if(p[1]!=='orders')fail(404,'Not found.');
    if(p.length===2&&m==='GET'){
     const page=Math.max(0,Math.min(10000,parseInt(url.searchParams.get('page')||'0',10)||0)),search=clean(url.searchParams.get('q'),200),status=clean(url.searchParams.get('status'),50);
-    const rows=await q(db,"SELECT id,customer_name,title,source,status,deposit_paid,quote_pence,due_date,notification,updated_at FROM orders WHERE (?='' OR status=?) AND (?='' OR instr(lower(customer_name||' '||email||' '||title||' '||id),lower(?))>0) ORDER BY updated_at DESC LIMIT 51 OFFSET ?",status,status,search,search,page*50).all();
+    const rows=await q(db,"SELECT id,customer_name,title,source,status,deposit_paid,quote_pence,due_date,notification,updated_at FROM orders WHERE (?='' OR status=? OR (?='__active' AND status NOT IN ('Completed','Cancelled'))) AND (?='' OR instr(lower(customer_name||' '||email||' '||title||' '||id),lower(?))>0) ORDER BY updated_at DESC LIMIT 51 OFFSET ?",status,status,status,search,search,page*50).all();
     const stats=await db.prepare('SELECT status,COUNT(*) AS count FROM orders GROUP BY status').all();return json({orders:rows.results.slice(0,50),more:rows.results.length>50,stats:stats.results});
    }
    if(p.length===2&&m==='POST'){
