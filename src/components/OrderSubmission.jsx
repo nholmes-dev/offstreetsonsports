@@ -84,7 +84,7 @@ export function OrderReceipt({receipt}){
  return <div className="w-full max-w-lg mt-6 p-5 rounded-xl border border-brand/40 bg-zinc-900 text-left">
   <p className="text-xs font-bold uppercase text-brand tracking-widest">Your enquiry reference</p>
   <p className="font-mono text-lg mt-1 break-all">{receipt.id}</p>
-  <p className="text-sm text-zinc-300 my-3">Save your private link to track progress, send a message or upload artwork. Anyone with the link can access this enquiry, so keep it private.</p>
+  <p className="text-sm text-zinc-300 my-3">Save your private link to track progress and send messages. Anyone with the link can access this enquiry, so keep it private.</p>
   {!!result.uploaded&&<p className="text-green-300 text-sm mb-3">{result.uploaded} artwork file(s) uploaded.</p>}
   {!!result.failed?.length&&<div role="alert" className="text-amber-200 text-sm mb-3 space-y-2"><p>Your enquiry is saved, but some artwork could not be uploaded.</p>{result.failed.map(f=><p key={f.id} className="break-all">{f.file.name}: {f.error}</p>)}<button type="button" disabled={busy} onClick={retryFiles} className="underline">{busy?'Retrying…':'Retry failed files'}</button><p>You can also upload later from your private link.</p></div>}
   <a href={receipt.link} className="inline-block rounded-lg px-4 py-3 bg-brand text-black font-black uppercase text-sm">Open your order</a>
