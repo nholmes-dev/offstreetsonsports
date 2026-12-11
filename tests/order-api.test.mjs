@@ -7,7 +7,7 @@ import {randomHex} from '../src/orderWorkflow.js';
 
 function database(){
  const sqlite=new DatabaseSync(':memory:');
- for(const path of ['0001_orders.sql','0002_order_history.sql','0003_quotes_and_actions.sql','0004_admin_auth.sql','0005_business_workflow.sql'])sqlite.exec(readFileSync(new URL('../migrations/'+path,import.meta.url),'utf8'));
+ for(const path of ['0001_orders.sql','0002_order_history.sql','0003_quotes_and_actions.sql','0004_admin_auth.sql','0005_business_workflow.sql','0006_invoices.sql'])sqlite.exec(readFileSync(new URL('../migrations/'+path,import.meta.url),'utf8'));
  const wrap=(sql,args=[])=>({
   bind:(...values)=>wrap(sql,values),
   first:async()=>sqlite.prepare(sql).get(...args)||null,
@@ -141,6 +141,19 @@ test('order lifecycle, authorisation, duplicate submissions, deposits, messages 
   const proofView=await (await call('orders/'+id,{token:rotated.token})).json();assert.equal(proofView.proofs.length,2);assert.ok(proofView.proofs.every(p=>p.approved_at));
   row=(await (await call(path,{jwt:admin})).json()).order;
   assert.equal((await call(path,{method:'PATCH',jwt:admin,body:{...costed,version:row.version,status:'Ordered / In production',quote_pence:17500}})).status,200);
+  assert.equal((await call(path+'/invoice',{method:'POST',jwt:admin,body:{}})).status,403);
+  assert.equal((await call('orders/'+id+'/accept-quote',{method:'POST',token:rotated.token,body:{revision:4}})).status,200);
+  row=(await (await call(path,{jwt:admin})).json()).order;
+  assert.equal((await call(path,{method:'PATCH',jwt:admin,body:{...costed,version:row.version,status:'Dispatched',quote_pence:17500}})).status,200);
+  row=(await (await call(path,{jwt:admin})).json()).order;
+  const invoiceEnv={...env,NON_VAT_INVOICES_ENABLED:'true'},invoiceBody={version:row.version,nonVat:true,sellerName:'Test Seller',sellerAddress:'Fictional Address',sellerContact:'seller@example.com',buyerName:'Test Customer',buyerAddress:'Fictional Buyer Address',description:'Two custom kits',supplyDate:'2020-01-01'};
+  assert.equal((await call(path+'/invoice',{method:'POST',jwt:admin,body:{...invoiceBody,nonVat:false},override:invoiceEnv})).status,409);
+  assert.equal((await call(path+'/invoice',{method:'POST',jwt:admin,body:{...invoiceBody,buyerAddress:''},override:invoiceEnv})).status,400);
+  const inv=await call(path+'/invoice',{method:'POST',jwt:admin,body:invoiceBody,override:invoiceEnv});assert.equal(inv.status,201);const invoice=(await inv.json()).invoice;
+  assert.equal(invoice.total_pence,17500);assert.equal(invoice.paid_pence,7500);
+  assert.equal((await call(path+'/invoice',{method:'POST',jwt:admin,body:invoiceBody,override:invoiceEnv})).status,409);
+  assert.equal((await (await call('orders/'+id,{token:rotated.token})).json()).invoice,null);
+  assert.equal((await (await call(path,{jwt:admin})).json()).invoice.id,invoice.id);
   const repeat=await call(path+'/repeat',{method:'POST',jwt:admin,body:{}});assert.equal(repeat.status,201);const repeated=await repeat.json();
   const copy=await (await call('admin/orders/'+repeated.id,{jwt:admin})).json();assert.equal(copy.order.status,'New enquiry');assert.equal(copy.order.published_quote_pence,null);assert.equal(copy.order.deposit_paid,0);assert.equal(copy.order.details['Estimated Total'],undefined);assert.equal(copy.attachments.length,0);
   const fictional=await (await call('admin/orders',{method:'POST',jwt:admin,body:{name:'TEST - Delete',email:'test@example.com',title:'Test'}})).json();
