@@ -80,8 +80,15 @@ test('order lifecycle, authorisation, duplicate submissions, deposits, messages 
   const uploadId=crypto.randomUUID(),uploadOptions={method:'POST',token,raw:png,extra:{'Content-Type':'image/png','X-File-Name':'logo.png','X-Upload-Id':uploadId}};
   const uploaded=await call('orders/'+id+'/files',uploadOptions);assert.equal(uploaded.status,201);const file=await uploaded.json();
   const retry=await call('orders/'+id+'/files',uploadOptions);assert.equal((await retry.json()).id,file.id);
+  const failedId=crypto.randomUUID(),failedOptions={...uploadOptions,extra:{...uploadOptions.extra,'X-Upload-Id':failedId}};
+  const unavailable={...env,ARTWORK:{...env.ARTWORK,put:async()=>{throw new Error('storage unavailable');}}};
+  assert.equal((await call('orders/'+id+'/files',{...failedOptions,override:unavailable})).status,503);
+  const preserved=await (await call('orders/'+id,{token})).json();assert.equal(preserved.order.id,id);assert.equal(preserved.attachments.length,1);
+  const recovered=await call('orders/'+id+'/files',failedOptions);assert.equal(recovered.status,201);
+  const recoveredFile=await recovered.json();assert.equal((await (await call('orders/'+id+'/files',failedOptions)).json()).id,recoveredFile.id);
+  assert.equal((await call('orders/'+id+'/files',{...failedOptions,override:{...env,ARTWORK:undefined}})).status,503);
   const unread=await (await call('admin/orders?status=__unread',{jwt:admin})).json();assert.equal(unread.attention.unread,1);assert.equal(unread.orders[0].id,id);
-  const current=await (await call(path,{jwt:admin})).json();assert.equal(current.attachments.length,1);assert.equal(current.events.filter(e=>e.kind==='Quote accepted').length,2);
+  const current=await (await call(path,{jwt:admin})).json();assert.equal(current.attachments.length,2);assert.equal(current.events.filter(e=>e.kind==='Quote accepted').length,2);
   assert.equal((await call(path+'/read',{method:'POST',jwt:admin,body:{eventId:Math.max(...current.events.map(e=>e.id))}})).status,200);
   assert.equal((await (await call('admin/orders?status=__unread',{jwt:admin})).json()).attention.unread,0);
   assert.equal((await call('orders/'+second.id+'/files/'+file.id,{token:second.token})).status,404);
