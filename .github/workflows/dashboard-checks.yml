@@ -23,12 +23,3 @@ jobs:
           npm audit --omit=dev --json > /tmp/oss-audit-runtime.json || true
           npm audit --json > /tmp/oss-audit-all.json || true
           node -e "for(const name of ['runtime','all']){const r=require('/tmp/oss-audit-'+name+'.json');console.log(name,JSON.stringify(r.metadata?.vulnerabilities||r.error));for(const [pkg,v] of Object.entries(r.vulnerabilities||{}))console.log(JSON.stringify({pkg,severity:v.severity,range:v.range,fix:v.fixAvailable,via:v.via.map(x=>typeof x==='string'?x:{title:x.title,url:x.url,range:x.range})}));}"
-      - name: Propose non-major dependency remediation
-        run: |
-          npm audit fix --package-lock-only --ignore-scripts || true
-          node -e "const fs=require('fs');for(const file of ['package.json','package-lock.json']){const s=fs.readFileSync(file).toString('base64');for(let i=0;i<s.length;i+=3000)console.log('LOCK_PROPOSAL:'+file+':'+i+':'+s.slice(i,i+3000));}"
-          npm ci
-          npm run build
-          node --test tests/order-api.test.mjs
-          npm audit --omit=dev || true
-          npm audit || true
