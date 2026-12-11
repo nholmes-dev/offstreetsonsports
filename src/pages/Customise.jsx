@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef } from 'react';
-import { useOrderSubmission, OrderSecurity, OrderReceipt } from '../components/OrderSubmission';
+import { useOrderSubmission, OrderSecurity, OrderReceipt, SubmissionArtwork } from '../components/OrderSubmission';
 import { motion, AnimatePresence } from 'framer-motion';
 import { ChevronRight, ChevronLeft, CheckCircle, Calculator, Plus, Trash2, User, Info, Mail, Sparkles } from 'lucide-react';
 
@@ -745,9 +745,10 @@ export default function Customise() {
                     <a href="/privacy" target="_blank" rel="noreferrer" className="text-brand hover:underline font-bold">Privacy Policy</a>
                   </span>
                 </label>
+                <SubmissionArtwork submission={submission} disabled={status === 'submitting'} />
                 <OrderSecurity submission={submission} />
                 <button onClick={handleSubmit} disabled={status === 'submitting' || !termsAccepted || !submission.ready} className="bg-white text-black px-10 py-4 rounded-lg font-black hover:bg-zinc-200 uppercase tracking-wide disabled:opacity-50 disabled:cursor-not-allowed text-lg w-full sm:w-auto transition-all">
-                  {status === 'submitting' ? 'Sending...' : 'Submit Request'}
+                  {status === 'submitting' ? (submission.progress || 'Sending...') : 'Submit Request'}
                 </button>
               </div>
             </motion.div>
