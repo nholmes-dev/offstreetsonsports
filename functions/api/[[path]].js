@@ -7,12 +7,15 @@ const fail=(status,message)=>{throw new Problem(status,message);};
 const clean=(v,max=2000)=>typeof v==='string'?v.trim().slice(0,max):'';
 const hash=async v=>Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(v))),b=>b.toString(16).padStart(2,'0')).join('');
 const newId=()=> 'OSS-'+randomHex(8).toUpperCase();
+const validDate=d=>!d||(/^\d{4}-\d{2}-\d{2}$/.test(d)&&Number.isFinite(Date.parse(d))&&new Date(d).toISOString().slice(0,10)===d);
+const money=(v,nullable=false)=>{if(nullable&&v===null)return null;if(!Number.isInteger(v)||v<0||v>100000000)fail(400,'Invalid amount.');return v;};
+const quoteWarning=o=>o.quote_pence>=1000000||(o.published_quote_pence>0&&Math.abs(o.quote_pence-o.published_quote_pence)>=50000&&(o.quote_pence>=o.published_quote_pence*3||o.quote_pence<=o.published_quote_pence/3));
 const q=(db,sql,...args)=>db.prepare(sql).bind(...args);
 const event=(db,id,actor,kind,body,visible=0)=>q(db,'INSERT INTO events(order_id,actor,kind,body,visible) VALUES(?,?,?,?,?)',id,actor,kind,body,visible);
 const get=(db,id)=>q(db,'SELECT * FROM orders WHERE id=?',id).first();
 const now="strftime('%Y-%m-%dT%H:%M:%fZ','now')";
 function adminView(o){const {token_hash,submission_id,details_json,...rest}=o;return {...rest,details:JSON.parse(details_json)};}
-function publicView(o){const {id,title,customer_name,status,deposit_paid,deposit_pence,published_quote_pence,quote_revision,quote_accepted_revision,additional_paid_pence,due_date,tracking,updated_at}=o;return {id,title,customer_name,status,deposit_paid,deposit_pence,published_quote_pence,quote_revision,quote_accepted_revision,additional_paid_pence,due_date,tracking,updated_at,details:JSON.parse(o.details_json)};}
+function publicView(o){const {id,title,customer_name,status,deposit_paid,deposit_pence,published_quote_pence,quote_revision,quote_accepted_revision,additional_paid_pence,due_date,event_date,tracking,updated_at}=o;return {id,title,customer_name,status,deposit_paid,deposit_pence,published_quote_pence,quote_revision,quote_accepted_revision,additional_paid_pence,due_date,event_date,tracking,updated_at,details:JSON.parse(o.details_json)};}
 async function bytes(request,max){
  const reader=request.body?.getReader();if(!reader)fail(400,'Missing request body.');
  let size=0;const chunks=[];while(true){const {done,value}=await reader.read();if(done)break;size+=value.length;if(size>max){await reader.cancel();fail(413,'Request too large.');}chunks.push(value);}
@@ -53,7 +56,8 @@ async function createPublic(ctx){
 }
 async function detail(env,o,admin){
  const db=env.DB,events=await q(db,'SELECT id,actor,kind,body,created_at FROM events WHERE order_id=? '+(admin?'':'AND visible=1 ')+'ORDER BY id DESC LIMIT 500',o.id).all(),attachments=await q(db,'SELECT id,name,mime,bytes,created_at FROM attachments WHERE order_id=? ORDER BY created_at',o.id).all();
- return json({order:admin?adminView(o):publicView(o),events:events.results.reverse(),attachments:attachments.results,uploadsEnabled:!!env.ARTWORK});
+ const proofs=await q(db,'SELECT p.revision,p.attachment_id,p.approved_at,p.created_at,a.name FROM design_proofs p JOIN attachments a ON a.id=p.attachment_id AND a.order_id=p.order_id WHERE p.order_id=? ORDER BY p.revision DESC',o.id).all();
+ return json({order:admin?adminView(o):publicView(o),events:events.results.reverse(),attachments:attachments.results,proofs:proofs.results,uploadsEnabled:!!env.ARTWORK,testDeleteEnabled:admin&&env.TEST_ORDER_DELETE_ENABLED==='true'});
 }
 async function upload(ctx,o,actor){
  const {env,request}=ctx,db=env.DB;if(!env.ARTWORK)fail(503,'Artwork storage is not configured.');if(FINISHED.includes(o.status))fail(409,'Order closed.');
@@ -64,7 +68,8 @@ async function upload(ctx,o,actor){
  const uploadId=request.headers.get('x-upload-id');
  if(uploadId&&!/^[a-f0-9-]{36}$/.test(uploadId))fail(400,'Invalid upload identifier.');
  if(uploadId){const previous=await q(db,'SELECT id FROM attachments WHERE order_id=? AND upload_id=?',o.id,uploadId).first();if(previous){if(await env.ARTWORK.get(o.id+'/'+previous.id))return json({id:previous.id});fail(409,'Upload is still being saved. Try again shortly.');}}
- const id=randomHex(16),key=o.id+'/'+id,reserved=await q(db,'INSERT INTO attachments(id,order_id,name,mime,bytes,upload_id) SELECT ?,?,?,?,?,? WHERE (SELECT COUNT(*) FROM attachments WHERE order_id=?)<10',id,o.id,name,mime,data.length,uploadId||null,o.id).run();
+ const id=randomHex(16),key=o.id+'/'+id;let reserved;
+ try{reserved=await q(db,'INSERT INTO attachments(id,order_id,name,mime,bytes,upload_id) SELECT ?,?,?,?,?,? WHERE (SELECT COUNT(*) FROM attachments WHERE order_id=?)<10',id,o.id,name,mime,data.length,uploadId||null,o.id).run();}catch(e){if(String(e).includes('ARTWORK_CAPACITY'))fail(409,'Artwork storage limit reached. Contact Off Streets On Sports.');throw e;}
  if(!reserved.meta.changes)fail(409,'Maximum 10 files per order.');
  try{await env.ARTWORK.put(key,data);await db.batch([event(db,o.id,actor,'Artwork','Uploaded '+name,1),q(db,"UPDATE orders SET updated_at="+now+",version=version+1 WHERE id=?",o.id)]);}
  catch(err){await env.ARTWORK.delete(key).catch(()=>{});await q(db,'DELETE FROM attachments WHERE id=?',id).run();throw err;}
@@ -79,13 +84,14 @@ async function download(env,o,id){
 async function update(db,o,b,actor){
  if(b.version!==o.version)fail(409,'Order changed. Refresh before saving.');
  if(!STAGES.includes(b.status)||typeof b.deposit_paid!=='boolean')fail(400,'Invalid stage or deposit.');
- const money=(v,nullable=false)=>{if(nullable&&v===null)return null;if(!Number.isInteger(v)||v<0||v>100000000)fail(400,'Invalid amount.');return v;};
  const quote=money(b.quote_pence,true),deposit=money(b.deposit_pence),due=clean(b.due_date,10),additional=money(b.additional_paid_pence??o.additional_paid_pence),followUp=clean(b.follow_up_date??o.follow_up_date,10),action=clean(b.action_needed??o.action_needed,500);
  if(DEPOSIT_REQUIRED.includes(b.status)&&!b.deposit_paid&&deposit>0)fail(400,'Record deposit as paid or set to zero if waived before progressing.');
- if([due,followUp].some(d=>d&&(!/^\d{4}-\d{2}-\d{2}$/.test(d)||!Number.isFinite(Date.parse(d))||new Date(d).toISOString().slice(0,10)!==d)))fail(400,'Invalid date.');
+ const eventDate=clean(b.event_date??o.event_date,10),supplierCost=money(b.supplier_cost_pence===undefined?o.supplier_cost_pence:b.supplier_cost_pence,true);
+ if(![due,followUp,eventDate].every(validDate))fail(400,'Invalid date.');
+ if(['Ordered / In production','Ready to dispatch','Dispatched','Completed'].includes(b.status)){const proof=await q(db,'SELECT approved_at FROM design_proofs WHERE order_id=? ORDER BY revision DESC LIMIT 1',o.id).first();if(proof&&!proof.approved_at)fail(400,'The latest design proof must be approved before production.');}
  if(b.status==='Quote sent'&&o.published_quote_pence==null)fail(400,'Publish the actual quote before marking it as sent.');
  if(o.deposit_paid&&b.deposit_paid&&deposit!==o.deposit_pence)fail(400,'Mark the deposit unpaid before changing the recorded paid amount.');
- const result=await q(db,"UPDATE orders SET status=?,deposit_paid=?,quote_pence=?,deposit_pence=?,due_date=?,tracking=?,notes=?,additional_paid_pence=?,action_needed=?,follow_up_date=?,version=version+1,updated_at="+now+" WHERE id=? AND version=?",b.status,+b.deposit_paid,quote,deposit,due,clean(b.tracking,500),clean(b.notes,10000),additional,action,followUp,o.id,o.version).run();
+ const result=await q(db,"UPDATE orders SET status=?,deposit_paid=?,quote_pence=?,deposit_pence=?,due_date=?,tracking=?,notes=?,additional_paid_pence=?,action_needed=?,follow_up_date=?,supplier_name=?,supplier_reference=?,supplier_cost_pence=?,event_date=?,version=version+1,updated_at="+now+" WHERE id=? AND version=?",b.status,+b.deposit_paid,quote,deposit,due,clean(b.tracking,500),clean(b.notes,10000),additional,action,followUp,clean(b.supplier_name??o.supplier_name,200),clean(b.supplier_reference??o.supplier_reference,200),supplierCost,eventDate,o.id,o.version).run();
  if(!result.meta.changes)fail(409,'Order changed. Refresh before saving.');
  await event(db,o.id,actor,'Updated','Order details updated').run();return json({order:adminView(await get(db,o.id))});
 }
@@ -95,6 +101,7 @@ async function publishQuote(db,o,request){
  if(b.version!==o.version)fail(409,'Order changed. Refresh before publishing.');
  if(o.quote_pence==null)fail(400,'Save an actual quote first.');
  if(o.published_quote_pence===o.quote_pence)fail(409,'This quote has already been published.');
+ if(quoteWarning(o)&&b.confirmAmount!==o.quote_pence)fail(400,'Unusually large quote or price change. Confirm the exact amount before publishing.');
  const stage=['New enquiry','Awaiting information','Quote sent','Awaiting deposit'].includes(o.status)?'Quote sent':o.status;
  const result=await q(db,"UPDATE orders SET published_quote_pence=quote_pence,quote_revision=quote_revision+1,quote_accepted_revision=NULL,status=?,version=version+1,updated_at="+now+" WHERE id=? AND version=?",stage,o.id,o.version).run();
  if(!result.meta.changes)fail(409,'Order changed. Refresh before publishing.');
@@ -107,6 +114,54 @@ async function acceptQuote(db,o,request){
  const result=await q(db,"UPDATE orders SET quote_accepted_revision=quote_revision,version=version+1,updated_at="+now+" WHERE id=? AND quote_revision=? AND version=?",o.id,b.revision,o.version).run();
  if(!result.meta.changes)fail(409,'Order changed. Refresh before accepting.');
  return json({ok:true});
+}
+async function publishProof(ctx,o,actor){
+ const {env,request}=ctx,db=env.DB,b=await body(request);
+ if(!env.ARTWORK)fail(503,'Artwork storage is not configured.');
+ if(!['Designing','Awaiting approval'].includes(o.status))fail(409,'Move the order to Designing or Awaiting approval first.');
+ if(b.version!==o.version)fail(409,'Order changed. Refresh before publishing.');
+ const file=await q(db,'SELECT id,name FROM attachments WHERE order_id=? AND id=?',o.id,clean(b.attachmentId,32)).first();
+ if(!file||!await env.ARTWORK.get(o.id+'/'+file.id))fail(404,'Artwork file not found.');
+ // Version guard on insert and order update; the D1 batch is atomic.
+ const result=await db.batch([
+ q(db,'INSERT INTO design_proofs(order_id,revision,attachment_id) SELECT id,(SELECT COALESCE(MAX(revision),0)+1 FROM design_proofs WHERE order_id=orders.id),? FROM orders WHERE id=? AND version=?',file.id,o.id,o.version),
+ q(db,"UPDATE orders SET status='Awaiting approval',version=version+1,updated_at="+now+" WHERE id=? AND version=?",o.id,o.version)
+ ]);
+ if(!result[0].meta.changes)fail(409,'Order changed. Refresh before publishing.');
+ return json({ok:true});
+}
+async function approveProof(db,o,request){
+ const b=await body(request);
+ if(o.status!=='Awaiting approval')fail(409,'Design approval is not currently open.');
+ const latest=await q(db,'SELECT * FROM design_proofs WHERE order_id=? ORDER BY revision DESC LIMIT 1',o.id).first();
+ if(!latest||b.revision!==latest.revision)fail(409,'This proof has been replaced. Refresh the order.');
+ if(latest.approved_at)return json({ok:true});
+ const result=await q(db,"UPDATE design_proofs SET approved_at="+now+" WHERE order_id=? AND revision=? AND approved_at IS NULL AND revision=(SELECT MAX(revision) FROM design_proofs WHERE order_id=?) AND EXISTS(SELECT 1 FROM orders WHERE id=? AND status='Awaiting approval')",o.id,b.revision,o.id,o.id).run();
+ if(!result.meta.changes)fail(409,'Proof changed. Refresh the order.');
+ return json({ok:true});
+}
+async function duplicateOrder(db,o,actor){
+ const id=newId(),token=randomHex(),details=JSON.parse(o.details_json);
+ for(const key of Object.keys(details))if(key==='Estimated Total'||key==='Note'||key.endsWith(' — Estimate'))delete details[key];
+ await db.batch([q(db,'INSERT INTO orders(id,token_hash,source,customer_name,email,phone,title,details_json) VALUES(?,?,?,?,?,?,?,?)',id,await hash(token),'Repeat order',o.customer_name,o.email,o.phone,o.title,JSON.stringify(details)),event(db,id,actor,'Created','Repeat enquiry created from '+o.id)]);
+ return json({id,token},201);
+}
+const csvCell=value=>{let s=String(value??'');if(/^[\s\u0000-\u001f]*[=+@-]/.test(s)||/^[\t\r\n]/.test(s))s="'"+s;return '"'+s.replace(/"/g,'""')+'"';};
+async function exportOrders(db,url){
+ const after=clean(url.searchParams.get('after'),30);
+ if(after&&!validReference(after))fail(400,'Invalid export cursor.');
+ const cols=['id','customer_name','email','phone','title','source','status','published_quote_pence','deposit_pence','deposit_paid','additional_paid_pence','supplier_name','supplier_reference','supplier_cost_pence','due_date','event_date','follow_up_date','action_needed','tracking','notes','details_json','created_at','updated_at'];
+ const r=await q(db,'SELECT '+cols.join(',')+' FROM orders WHERE id>? ORDER BY id LIMIT 501',after).all();
+ const rows=r.results.slice(0,500),csv=[cols.map(csvCell).join(','),...rows.map(o=>cols.map(k=>csvCell(o[k])).join(','))].join('\r\n');
+ return new Response(csv,{headers:{...headers,'Content-Type':'text/csv; charset=utf-8','Content-Disposition':'attachment; filename="oss-orders.csv"','X-Next-Cursor':r.results.length>500?rows[rows.length-1].id:''}});
+}
+async function agenda(db){
+ const rows=await db.prepare("SELECT id,customer_name,title,status,due_date,event_date,follow_up_date,action_needed FROM orders WHERE status NOT IN ('Completed','Cancelled') AND (due_date<>'' OR event_date<>'' OR follow_up_date<>'') ORDER BY MIN(COALESCE(NULLIF(due_date,''),'9999-12-31'),COALESCE(NULLIF(event_date,''),'9999-12-31'),COALESCE(NULLIF(follow_up_date,''),'9999-12-31')) LIMIT 501").all();
+ return json({orders:rows.results.slice(0,500),more:rows.results.length>500});
+}
+async function financials(db){
+ const r=await db.prepare("SELECT COUNT(*) AS count,COALESCE(SUM(published_quote_pence),0) AS quoted,COALESCE(SUM(CASE WHEN deposit_paid=1 THEN deposit_pence ELSE 0 END+additional_paid_pence),0) AS paid,COALESCE(SUM(CASE WHEN published_quote_pence IS NOT NULL THEN MAX(0,published_quote_pence-(CASE WHEN deposit_paid=1 THEN deposit_pence ELSE 0 END+additional_paid_pence)) ELSE 0 END),0) AS outstanding,COALESCE(SUM(CASE WHEN published_quote_pence IS NOT NULL AND supplier_cost_pence IS NOT NULL THEN published_quote_pence-supplier_cost_pence ELSE 0 END),0) AS estimated_margin,COALESCE(SUM(CASE WHEN published_quote_pence IS NOT NULL AND supplier_cost_pence IS NOT NULL THEN 1 ELSE 0 END),0) AS costed FROM orders WHERE status<>'Cancelled'").first();
+ return json(r);
 }
 async function message(db,o,request,actor){
  if(actor==='Customer'&&FINISHED.includes(o.status))fail(409,'Order closed.');
@@ -137,10 +192,13 @@ export async function onRequest(ctx){
    }
    const actor=await adminIdentity(request,env);if(!actor)fail(401,'Please sign in to the dashboard.');
    if(p[1]==='me'&&p.length===2&&m==='GET')return json({username:actor,publicOrigin:env.PUBLIC_ORDER_ORIGIN||url.origin});
+   if(p[1]==='agenda'&&p.length===2&&m==='GET')return await agenda(db);
+   if(p[1]==='financials'&&p.length===2&&m==='GET')return await financials(db);
+   if(p[1]==='export'&&p.length===2&&m==='GET')return await exportOrders(db,url);
    if(p[1]!=='orders')fail(404,'Not found.');
    if(p.length===2&&m==='GET'){
     const page=Math.max(0,Math.min(10000,parseInt(url.searchParams.get('page')||'0',10)||0)),search=clean(url.searchParams.get('q'),200),status=clean(url.searchParams.get('status'),50);
-    const unread="EXISTS(SELECT 1 FROM events e WHERE e.order_id=orders.id AND e.id>orders.last_seen_event_id AND e.actor='Customer' AND e.kind IN ('Message','Artwork','Quote accepted'))";
+    const unread="EXISTS(SELECT 1 FROM events e WHERE e.order_id=orders.id AND e.id>orders.last_seen_event_id AND e.actor='Customer' AND e.kind IN ('Message','Artwork','Quote accepted','Design approved'))";
     const active="status NOT IN ('Completed','Cancelled')";
     const due="follow_up_date<>'' AND follow_up_date<=date('now')";
     const rows=await q(db,"SELECT id,customer_name,title,source,status,deposit_paid,quote_pence,published_quote_pence,due_date,follow_up_date,action_needed,notification,updated_at,("+unread+") AS unread FROM orders WHERE (?='' OR status=? OR (?='__active' AND "+active+") OR (?='__followup' AND "+active+" AND "+due+") OR (?='__unread' AND "+unread+") OR (?='__deadline' AND "+active+" AND due_date<>'' AND due_date<=date('now','+7 days'))) AND (?='' OR instr(lower(customer_name||' '||email||' '||title||' '||id),lower(?))>0) ORDER BY updated_at DESC LIMIT 51 OFFSET ?",status,status,status,status,status,status,search,search,page*50).all();
@@ -158,6 +216,14 @@ export async function onRequest(ctx){
    if(p.length===3&&m==='GET')return await detail(env,o,true);
    if(p.length===3&&m==='PATCH')return await update(db,o,await body(request),actor);
    if(p[3]==='publish-quote'&&p.length===4&&m==='POST')return await publishQuote(db,o,request);
+   if(p[3]==='publish-proof'&&p.length===4&&m==='POST')return await publishProof(ctx,o,actor);
+   if(p[3]==='repeat'&&p.length===4&&m==='POST')return await duplicateOrder(db,o,actor);
+   if(p.length===3&&m==='DELETE'){
+    if(env.TEST_ORDER_DELETE_ENABLED!=='true'||!o.customer_name.startsWith('TEST - ')||!(/@example\.com$/i.test(o.email)||!o.email))fail(403,'Only explicitly enabled fictional test orders can be deleted.');
+    const b=await body(request);if(b.confirm!==o.id||b.version!==o.version)fail(409,'Confirm the exact current order reference.');
+    const deleted=await q(db,'DELETE FROM orders WHERE id=? AND version=? AND NOT EXISTS(SELECT 1 FROM attachments WHERE order_id=?)',o.id,o.version,o.id).run();
+    if(!deleted.meta.changes)fail(409,'Order changed or has artwork. Developer cleanup is required.');return json({ok:true});
+   }
    if(p[3]==='read'&&p.length===4&&m==='POST'){
     const b=await body(request);
     if(!Number.isSafeInteger(b.eventId)||b.eventId<0)fail(400,'Invalid activity marker.');
@@ -177,6 +243,7 @@ export async function onRequest(ctx){
    const o=await get(db,p[1]);if(!o||o.token_hash!==await hash(token))fail(404,'Order link is invalid or has been replaced.');
    if(p.length===2&&m==='GET')return await detail(env,o,false);
    if(p[2]==='accept-quote'&&p.length===3&&m==='POST')return await acceptQuote(db,o,request);
+   if(p[2]==='approve-proof'&&p.length===3&&m==='POST')return await approveProof(db,o,request);
    if(p[2]==='message'&&p.length===3&&m==='POST')return await message(db,o,request,'Customer');
    if(p[2]==='files'&&p.length===3&&m==='POST')return await upload(ctx,o,'Customer');
    if(p[2]==='files'&&p.length===4&&m==='GET')return await download(env,o,p[3]);
