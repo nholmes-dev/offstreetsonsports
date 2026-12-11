@@ -117,6 +117,8 @@ test('order lifecycle, authorisation, duplicate submissions, deposits, messages 
   assert.equal((await call(auth+'login',{method:'POST',body:login})).status,401);
   const changed=await call(auth+'login',{method:'POST',body:{...login,password:newPassword}});assert.equal(changed.status,200);const changedCookie=changed.headers.get('Set-Cookie').split(';')[0];
   assert.equal((await call(auth+'logout',{method:'POST',jwt:changedCookie,body:{}})).status,200);assert.equal((await call('admin/orders',{jwt:changedCookie})).status,401);
+  const finalSession=await call(auth+'login',{method:'POST',body:{...login,password:newPassword}});assert.equal(finalSession.status,200);
+  await env.DB.prepare('UPDATE admin_sessions SET expires_at=0').run();assert.equal((await call('admin/orders',{jwt:finalSession.headers.get('Set-Cookie').split(';')[0]})).status,401);
   assert.equal((await call(auth+'login',{method:'POST',body:{...login,password:newPassword}})).status,429);
  }finally{globalThis.fetch=originalFetch;}
 });
