@@ -7,7 +7,7 @@ import {randomHex} from '../src/orderWorkflow.js';
 
 function database(){
  const sqlite=new DatabaseSync(':memory:');
- for(const path of ['0001_orders.sql','0002_order_history.sql'])sqlite.exec(readFileSync(new URL('../migrations/'+path,import.meta.url),'utf8'));
+ for(const path of ['0001_orders.sql','0002_order_history.sql','0003_quotes_and_actions.sql'])sqlite.exec(readFileSync(new URL('../migrations/'+path,import.meta.url),'utf8'));
  const wrap=(sql,args=[])=>({
   bind:(...values)=>wrap(sql,values),
   first:async()=>sqlite.prepare(sql).get(...args)||null,
@@ -37,7 +37,7 @@ test('order lifecycle, authorisation, duplicate submissions, deposits, messages 
   assert.equal((await call('admin/orders',{jwt:admin.slice(0,-10)+'AAAAAAAAAA'})).status,401);
   assert.equal((await call('config',{override:{}})).status,200);
   assert.equal((await call('config',{override:{ORDER_SYSTEM_ENABLED:'true'}})).status,503);
-  const token=randomHex(),request={submissionId:crypto.randomUUID(),token,source:'Kit builder',termsAccepted:true,turnstileToken:'valid',details:{Name:'Test Customer',Email:'customer@example.com','Item 1 — Product':'2x Kit'}};
+  const token=randomHex(),request={submissionId:crypto.randomUUID(),token,source:'Kit builder',termsAccepted:true,turnstileToken:'valid',details:{Name:'Test Customer',Email:'customer@example.com','Item 1 — Product':'2x Kit','Estimated Total':'From £120'}};
   assert.equal((await call('enquiries',{method:'POST',body:request,origin:'https://evil.example'})).status,403);
   assert.equal((await call('enquiries',{method:'POST',body:{...request,termsAccepted:false}})).status,400);
   const created=await call('enquiries',{method:'POST',body:request});assert.equal(created.status,201);const {id}=await created.json();
@@ -50,12 +50,40 @@ test('order lifecycle, authorisation, duplicate submissions, deposits, messages 
   assert.equal((await call(path,{method:'PATCH',jwt:admin,body:{...patch,deposit_paid:true}})).status,200);
   assert.equal((await call(path,{method:'PATCH',jwt:admin,body:{...patch,deposit_paid:true}})).status,409);
   const view=await (await call('orders/'+id,{token})).json();assert.equal(view.order.status,'Designing');assert.equal(view.order.deposit_paid,1);assert.equal(view.order.notes,undefined);assert.equal(view.order.token_hash,undefined);assert.ok(!JSON.stringify(view).includes('private supplier info'));assert.ok(view.events.some(e=>e.kind==='Deposit'));
+  assert.equal(view.order.quote_pence,undefined);assert.equal(view.order.published_quote_pence,null);
+  assert.equal(view.order.details['Estimated Total'],'From £120');
+  let latest=(await (await call(path,{jwt:admin})).json()).order;
+  assert.equal((await call(path+'/publish-quote',{method:'POST',body:{version:latest.version}})).status,401);
+  assert.equal((await call(path+'/publish-quote',{method:'POST',jwt:admin,body:{version:latest.version}})).status,200);
+  let published=(await (await call('orders/'+id,{token})).json()).order;
+  assert.equal(published.published_quote_pence,15000);assert.equal(published.quote_revision,1);
+  assert.equal((await call('orders/'+id+'/accept-quote',{method:'POST',token,body:{revision:1}})).status,200);
+  assert.equal((await call('orders/'+id+'/accept-quote',{method:'POST',token,body:{revision:1}})).status,200);
+  latest=(await (await call(path,{jwt:admin})).json()).order;
+  assert.equal(latest.quote_accepted_revision,1);
+  const amended={...patch,version:latest.version,deposit_paid:true,quote_pence:17500,additional_paid_pence:2500,action_needed:'Chase logo',follow_up_date:'2020-01-01',due_date:'2020-01-05'};
+  assert.equal((await call(path,{method:'PATCH',jwt:admin,body:amended})).status,200);
+  published=(await (await call('orders/'+id,{token})).json()).order;
+  assert.equal(published.published_quote_pence,15000);assert.equal(published.quote_accepted_revision,1);assert.equal(published.additional_paid_pence,2500);assert.equal(published.action_needed,undefined);
+  latest=(await (await call(path,{jwt:admin})).json()).order;
+  assert.equal((await call(path+'/publish-quote',{method:'POST',jwt:admin,body:{version:latest.version}})).status,200);
+  assert.equal((await call('orders/'+id+'/accept-quote',{method:'POST',token,body:{revision:1}})).status,409);
+  published=(await (await call('orders/'+id,{token})).json()).order;
+  assert.equal(published.published_quote_pence,17500);assert.equal(published.quote_accepted_revision,null);
+  assert.equal((await call('orders/'+id+'/accept-quote',{method:'POST',token,body:{revision:2}})).status,200);
+  const followups=await (await call('admin/orders?status=__followup',{jwt:admin})).json();assert.equal(followups.orders[0].id,id);assert.equal(followups.attention.followups,1);assert.equal(followups.attention.deadlines,1);
   assert.equal((await call('orders/'+id+'/message',{method:'POST',token,body:{message:'Change colour to gold'}})).status,200);
   assert.equal((await call(path+'/message',{method:'POST',jwt:admin,body:{message:'Please send a logo'}})).status,200);
   const manual=await call('admin/orders',{method:'POST',jwt:admin,body:{name:'Manual Customer',title:'Rugby kit',description:'Test'}});assert.equal(manual.status,201);const second=await manual.json();
   assert.equal((await call('orders/'+second.id,{token})).status,404);
   const png=new Uint8Array([137,80,78,71,13,10,26,10,1]);
-  const uploaded=await call('orders/'+id+'/files',{method:'POST',token,raw:png,extra:{'Content-Type':'image/png','X-File-Name':'logo.png'}});assert.equal(uploaded.status,201);const file=await uploaded.json();
+  const uploadId=crypto.randomUUID(),uploadOptions={method:'POST',token,raw:png,extra:{'Content-Type':'image/png','X-File-Name':'logo.png','X-Upload-Id':uploadId}};
+  const uploaded=await call('orders/'+id+'/files',uploadOptions);assert.equal(uploaded.status,201);const file=await uploaded.json();
+  const retry=await call('orders/'+id+'/files',uploadOptions);assert.equal((await retry.json()).id,file.id);
+  const unread=await (await call('admin/orders?status=__unread',{jwt:admin})).json();assert.equal(unread.attention.unread,1);assert.equal(unread.orders[0].id,id);
+  const current=await (await call(path,{jwt:admin})).json();assert.equal(current.attachments.length,1);assert.equal(current.events.filter(e=>e.kind==='Quote accepted').length,2);
+  assert.equal((await call(path+'/read',{method:'POST',jwt:admin,body:{eventId:Math.max(...current.events.map(e=>e.id))}})).status,200);
+  assert.equal((await (await call('admin/orders?status=__unread',{jwt:admin})).json()).attention.unread,0);
   assert.equal((await call('orders/'+second.id+'/files/'+file.id,{token:second.token})).status,404);
   const downloaded=await call(path+'/files/'+file.id,{jwt:admin});assert.equal(downloaded.status,200);assert.equal(downloaded.headers.get('Content-Type'),'application/octet-stream');
   assert.equal((await call('orders/'+id+'/files',{method:'POST',token,raw:new Uint8Array([0]),extra:{'Content-Type':'image/png'}})).status,415);
