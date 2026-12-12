@@ -156,8 +156,9 @@ async function publishProof(ctx,o,actor){
 async function approveProof(db,o,request){
  const b=await body(request);
  if(o.status!=='Awaiting approval')fail(409,'Design approval is not currently open.');
- const latest=await q(db,'SELECT * FROM design_proofs WHERE order_id=? ORDER BY revision DESC LIMIT 1',o.id).first();
+ const latest=await q(db,'SELECT p.*,a.review_state FROM design_proofs p JOIN attachments a ON a.id=p.attachment_id AND a.order_id=p.order_id WHERE p.order_id=? ORDER BY p.revision DESC LIMIT 1',o.id).first();
  if(!latest||b.revision!==latest.revision)fail(409,'This proof has been replaced. Refresh the order.');
+ if(latest.review_state!=='released')fail(409,'The proof is awaiting a security review. Please try again after it is released.');
  if(latest.approved_at)return json({ok:true});
  const result=await q(db,"UPDATE design_proofs SET approved_at="+now+" WHERE order_id=? AND revision=? AND approved_at IS NULL AND revision=(SELECT MAX(revision) FROM design_proofs WHERE order_id=?) AND EXISTS(SELECT 1 FROM orders WHERE id=? AND status='Awaiting approval')",o.id,b.revision,o.id,o.id).run();
  if(!result.meta.changes)fail(409,'Proof changed. Refresh the order.');
@@ -216,6 +217,8 @@ export async function onRequest(ctx){
   const db=env.DB;
   if(p[0]==='enquiries'&&p.length===1&&m==='POST')return await createPublic(ctx);
   if(p[0]==='admin'){
+   // Keep admin authentication and APIs on the dedicated configured origin.
+   if(env.ADMIN_ORIGIN&&url.origin!==env.ADMIN_ORIGIN)fail(404,'Administrator portal is not available on this host.');
    if(p[1]==='auth'&&p.length===3){
     if(p[2]==='status'&&m==='GET')return json({...await authStatus(env),siteKey:env.TURNSTILE_SITE_KEY||null});
     if(p[2]==='mfa'&&m==='GET')return json(await mfaStatus(request,env));
