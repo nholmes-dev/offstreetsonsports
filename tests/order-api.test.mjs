@@ -4,10 +4,11 @@ import {readFileSync} from 'node:fs';
 import {DatabaseSync} from 'node:sqlite';
 import {onRequest} from '../functions/api/[[path]].js';
 import {randomHex} from '../src/orderWorkflow.js';
+import {base32,totp} from '../functions/_lib/access.js';
 
 function database(){
  const sqlite=new DatabaseSync(':memory:');
- for(const path of ['0001_orders.sql','0002_order_history.sql','0003_quotes_and_actions.sql','0004_admin_auth.sql','0005_business_workflow.sql','0006_invoices.sql'])sqlite.exec(readFileSync(new URL('../migrations/'+path,import.meta.url),'utf8'));
+ for(const path of ['0001_orders.sql','0002_order_history.sql','0003_quotes_and_actions.sql','0004_admin_auth.sql','0005_business_workflow.sql','0006_invoices.sql','0007_readiness.sql'])sqlite.exec(readFileSync(new URL('../migrations/'+path,import.meta.url),'utf8'));
  const wrap=(sql,args=[])=>({
   bind:(...values)=>wrap(sql,values),
   first:async()=>sqlite.prepare(sql).get(...args)||null,
@@ -129,6 +130,13 @@ test('order lifecycle, authorisation, duplicate submissions, deposits, messages 
   const dates=await (await call('admin/agenda',{jwt:admin})).json();assert.equal(dates.orders[0].event_date,'2027-01-15');
   const csv=await call('admin/export',{jwt:admin});assert.equal(csv.status,200);const csvText=await csv.text();assert.ok(csvText.includes('Private supplier'));assert.ok(!csvText.includes(rotated.token));assert.equal((await call('admin/export')).status,401);
   row=(await (await call(path,{jwt:admin})).json()).order;
+  assert.equal((await call('orders/'+id+'/files/'+file.id,{token:rotated.token})).status,403);
+  assert.equal((await call(path+'/publish-proof',{method:'POST',jwt:admin,body:{version:row.version,attachmentId:file.id}})).status,409);
+  assert.equal((await call(path+'/files/'+file.id+'/review',{method:'POST',jwt:admin,body:{state:'released',scanned:false}})).status,400);
+  assert.equal((await call(path+'/files/'+file.id+'/review',{method:'POST',token:rotated.token,body:{state:'released',scanned:true}})).status,401);
+  assert.equal((await call(path+'/files/'+file.id+'/review',{method:'POST',jwt:admin,body:{state:'released',scanned:true}})).status,200);
+  assert.equal((await call('orders/'+id+'/files/'+file.id,{token:rotated.token})).status,200);
+  assert.equal((await call(path+'/files/'+recoveredFile.id+'/review',{method:'POST',jwt:admin,body:{state:'released',scanned:true}})).status,200);
   assert.equal((await call(path+'/publish-proof',{method:'POST',jwt:admin,body:{version:row.version,attachmentId:file.id}})).status,200);
   row=(await (await call(path,{jwt:admin})).json()).order;
   assert.equal((await call(path,{method:'PATCH',jwt:admin,body:{...costed,version:row.version,status:'Ordered / In production',quote_pence:17500}})).status,400);
@@ -154,8 +162,14 @@ test('order lifecycle, authorisation, duplicate submissions, deposits, messages 
   assert.equal((await call(path+'/invoice',{method:'POST',jwt:admin,body:invoiceBody,override:invoiceEnv})).status,409);
   assert.equal((await (await call('orders/'+id,{token:rotated.token})).json()).invoice,null);
   assert.equal((await (await call(path,{jwt:admin})).json()).invoice.id,invoice.id);
+  assert.equal((await call('admin/settings')).status,401);
+  const defaults=await (await call('admin/settings',{jwt:admin})).json();
+  const savedSettings={...defaults,seller_name:'Private Seller',seller_address:'Private Address',payment_details:'Private bank data',payment_terms:'Private terms',vat_status:'non-vat',default_deposit_pence:5000};
+  assert.equal((await call('admin/settings',{method:'PATCH',jwt:admin,body:savedSettings})).status,200);
+  assert.equal((await call('admin/settings',{method:'PATCH',jwt:admin,body:savedSettings})).status,409);
+  const customerSettings=await (await call('orders/'+id,{token:rotated.token})).json();assert.equal(customerSettings.businessSettings,null);assert.ok(!JSON.stringify(customerSettings).includes('Private bank data'));
   const repeat=await call(path+'/repeat',{method:'POST',jwt:admin,body:{}});assert.equal(repeat.status,201);const repeated=await repeat.json();
-  const copy=await (await call('admin/orders/'+repeated.id,{jwt:admin})).json();assert.equal(copy.order.status,'New enquiry');assert.equal(copy.order.published_quote_pence,null);assert.equal(copy.order.deposit_paid,0);assert.equal(copy.order.details['Estimated Total'],undefined);assert.equal(copy.attachments.length,0);
+  const copy=await (await call('admin/orders/'+repeated.id,{jwt:admin})).json();assert.equal(copy.order.status,'New enquiry');assert.equal(copy.order.published_quote_pence,null);assert.equal(copy.order.deposit_paid,0);assert.equal(copy.order.deposit_pence,5000);assert.equal(copy.order.details['Estimated Total'],undefined);assert.equal(copy.attachments.length,0);
   const fictional=await (await call('admin/orders',{method:'POST',jwt:admin,body:{name:'TEST - Delete',email:'test@example.com',title:'Test'}})).json();
   const delPath='admin/orders/'+fictional.id;
   assert.equal((await call(delPath,{method:'DELETE',jwt:admin,body:{confirm:fictional.id,version:0}})).status,403);
@@ -180,6 +194,23 @@ test('order lifecycle, authorisation, duplicate submissions, deposits, messages 
   assert.equal((await call(auth+'recover',{method:'POST',body:{...recovery,recoveryToken:randomHex()},override:recoveryEnv})).status,403);
   assert.equal((await call(auth+'recover',{method:'POST',body:recovery,override:recoveryEnv})).status,200);
   assert.equal((await call(auth+'recover',{method:'POST',body:recovery,override:recoveryEnv})).status,409);
-  assert.equal((await call(auth+'login',{method:'POST',body:login})).status,200);
+  const recoveredLogin=await call(auth+'login',{method:'POST',body:login});assert.equal(recoveredLogin.status,200);
+  const mfaCookie=recoveredLogin.headers.get('Set-Cookie').split(';')[0];
+  await env.DB.prepare('DELETE FROM admin_login_limits').run();
+  assert.equal((await (await call(auth+'mfa',{jwt:mfaCookie})).json()).enabled,false);
+  const enroll=await call(auth+'mfa-begin',{method:'POST',jwt:mfaCookie,body:{password,turnstileToken:'valid'}});assert.equal(enroll.status,200);const {secret}=await enroll.json();
+  const alphabet='ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';let bits=0,n=0,raw=[];for(const ch of secret){bits=(bits<<5)|alphabet.indexOf(ch);n+=5;if(n>=8){n-=8;raw.push((bits>>>n)&255);}}const key=new Uint8Array(raw);
+  const pending=await env.DB.prepare('SELECT * FROM admin_mfa_pending').first();assert.ok(!pending.encrypted_secret.includes(secret));
+  const code=await totp(key,Math.floor(Date.now()/30000));
+  const enrollment=await call(auth+'mfa-enable',{method:'POST',jwt:mfaCookie,body:{password,factor:code,turnstileToken:'valid'}});assert.equal(enrollment.status,200);const {codes}=await enrollment.json();assert.equal(codes.length,8);
+  assert.equal((await call('admin/orders',{jwt:mfaCookie})).status,401);
+  assert.equal((await call(auth+'login',{method:'POST',body:login})).status,401);
+  assert.equal((await call(auth+'login',{method:'POST',body:{...login,factor:code}})).status,401);
+  const emergency=await call(auth+'login',{method:'POST',body:{...login,factor:codes[0]}});assert.equal(emergency.status,200);const emergencyCookie=emergency.headers.get('Set-Cookie').split(';')[0];
+  assert.equal((await call(auth+'login',{method:'POST',body:{...login,factor:codes[0]}})).status,401);
+  assert.equal((await call(auth+'mfa-disable',{method:'POST',jwt:emergencyCookie,body:{password,factor:codes[1],turnstileToken:'valid'}})).status,200);
+  assert.equal((await call('admin/orders',{jwt:emergencyCookie})).status,401);
  }finally{globalThis.fetch=originalFetch;}
 });
+
+test('RFC 6238 test vectors and base32 encoding',async()=>{const secret=new TextEncoder().encode('12345678901234567890');assert.equal(base32(secret),'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ');assert.equal(await totp(secret,1,8),'94287082');assert.equal(await totp(secret,Math.floor(1111111109/30),8),'07081804');});
