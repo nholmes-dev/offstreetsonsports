@@ -55,19 +55,13 @@ export function useOrderSubmission(){
  function addFiles(incoming){const invalid=incoming.filter(f=>!allowedArtwork.includes(f.type)||!f.size||f.size>5*1024*1024);const good=incoming.filter(f=>!invalid.includes(f));const available=Math.max(0,10-files.length);setFiles(old=>[...old,...good.slice(0,Math.max(0,10-old.length)).map(file=>({id:crypto.randomUUID(),file}))]);setFileError([invalid.length?'Some files were not added. Use PNG, JPEG or PDF under 5 MB.':'',good.length>available?'Maximum 10 files per enquiry.':''].filter(Boolean).join(' '));}
  function removeFile(id){setFiles(old=>old.filter(f=>f.id!==id));setFileError('');}
  useEffect(()=>{let active=true;orderApi('config').then(data=>{if(active)setConfig(data);}).catch(()=>{if(active)setError('Submission service unavailable. Refresh before sending.');});return()=>{active=false;};},[]);
- async function submit(details,source,termsAccepted){
+ async function submit(details,source,termsAccepted,extra={}){
   setError('');
   try{
    if(!config)throw new Error('Submission service unavailable.');
-   if(!config.enabled){
-    // Keep the previous email-only production path when the feature is disabled.
-    // On Pages preview hosts, require configuration rather than send test emails.
-    if(location.hostname.endsWith('.pages.dev')&&location.hostname.split('.').length>3)throw new Error('Preview database is not enabled yet.');
-    const res=await fetch('https://formspree.io/f/xkolebrp',{method:'POST',headers:{'Content-Type':'application/json',Accept:'application/json'},body:JSON.stringify(details)});
-    const data=await res.json();if(!res.ok||!data.ok)throw new Error('Unable to send enquiry.');return true;
-   }
+   if(!config.enabled)throw new Error('Online enquiries are temporarily unavailable. Please contact us directly.');
    if(!identity.current)identity.current={submissionId:crypto.randomUUID(),token:randomHex()};
-   const data=await orderApi('enquiries',{method:'POST',body:{...identity.current,source,details,termsAccepted,turnstileToken:challenge}});
+   const data=await orderApi('enquiries',{method:'POST',body:{...identity.current,source,details,termsAccepted,turnstileToken:challenge,catalogueRevision:config.catalogueRevision,...extra}});
    const token=identity.current.token,failed=[];let uploaded=0;
    // Save the enquiry first. An artwork failure must not discard or duplicate it.
    setReceipt({id:data.id,link:orderLink(location.origin,data.id,token),uploaded:0,failed:[]});
@@ -78,7 +72,7 @@ export function useOrderSubmission(){
    setProgress('');setReceipt({id:data.id,link:orderLink(location.origin,data.id,token),uploaded,failed,token});return true;
   }catch(e){setError(e.message);setChallenge('');setReset(n=>n+1);return false;}
  }
- return {config,error,challenge,setChallenge,resetKey,receipt,submit,files,fileError,addFiles,removeFile,progress,ready:!!config&&(!config.enabled||!!challenge)};
+ return {config,error,challenge,setChallenge,resetKey,receipt,submit,files,fileError,addFiles,removeFile,progress,ready:!!config?.enabled&&!!challenge};
 }
 export function OrderReceipt({receipt}){
  const [copied,setCopied]=useState(false),[retry,setRetry]=useState(null),[busy,setBusy]=useState(false);

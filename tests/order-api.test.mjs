@@ -8,7 +8,7 @@ import {base32,totp} from '../functions/_lib/access.js';
 
 function database(){
  const sqlite=new DatabaseSync(':memory:');
- for(const path of ['0001_orders.sql','0002_order_history.sql','0003_quotes_and_actions.sql','0004_admin_auth.sql','0005_business_workflow.sql','0006_invoices.sql','0007_readiness.sql'])sqlite.exec(readFileSync(new URL('../migrations/'+path,import.meta.url),'utf8'));
+ for(const path of ['0001_orders.sql','0002_order_history.sql','0003_quotes_and_actions.sql','0004_admin_auth.sql','0005_business_workflow.sql','0006_invoices.sql','0007_readiness.sql','0008_catalogue.sql'])sqlite.exec(readFileSync(new URL('../migrations/'+path,import.meta.url),'utf8'));
  const wrap=(sql,args=[])=>({
   bind:(...values)=>wrap(sql,values),
   first:async()=>sqlite.prepare(sql).get(...args)||null,
@@ -52,14 +52,29 @@ test('order lifecycle, authorisation, duplicate submissions, deposits, messages 
   const storedSession=await env.DB.prepare('SELECT * FROM admin_sessions').first();assert.notEqual(storedSession.token_hash,admin.split('=')[1]);
   assert.equal((await call('config',{override:{}})).status,200);
   assert.equal((await call('config',{override:{ORDER_SYSTEM_ENABLED:'true'}})).status,503);
-  const token=randomHex(),request={submissionId:crypto.randomUUID(),token,source:'Kit builder',termsAccepted:true,turnstileToken:'valid',details:{Name:'Test Customer',Email:'customer@example.com','Item 1 — Product':'2x Kit','Estimated Total':'From £120'}};
+  const token=randomHex(),request={submissionId:crypto.randomUUID(),token,source:'Kit builder',termsAccepted:true,turnstileToken:'valid',catalogueRevision:0,items:[{garmentType:'Standard Fight Shorts',quantity:1}],details:{Name:'Test Customer',Email:'customer@example.com','Item 1 — Product':'2x Kit','Estimated Total':'From £1'}};
   assert.equal((await call('enquiries',{method:'POST',body:request,origin:'https://evil.example'})).status,403);
   assert.equal((await call('enquiries',{method:'POST',body:{...request,termsAccepted:false}})).status,400);
+  assert.equal((await call('enquiries',{method:'POST',body:{...request,items:[{garmentType:'Unknown product',quantity:1}]}})).status,400);
+  assert.equal((await call('enquiries',{method:'POST',body:{...request,catalogueRevision:99}})).status,409);
+  assert.equal((await call('admin/catalogue')).status,401);
+  const catalogue=await (await call('admin/catalogue',{jwt:admin})).json();
+  const draft=JSON.parse(JSON.stringify(catalogue.draft));
+  draft.categories[4].items.push({name:'New fictional product',active:true,minQty:2,fromPrice:12.5,enquiryOnly:false});
+  draft.sports['Fight Wear'][1].options.push('New fictional option');
+  const bad=JSON.parse(JSON.stringify(draft));bad.sports['Fight Wear'][0].label='Name';
+  assert.equal((await call('admin/catalogue',{method:'PATCH',jwt:admin,body:{version:catalogue.version,catalogue:bad}})).status,400);
+  const savedCatalogue=await call('admin/catalogue',{method:'PATCH',jwt:admin,body:{version:catalogue.version,catalogue:draft}});assert.equal(savedCatalogue.status,200);
+  const savedDraft=await savedCatalogue.json();
+  assert.ok(!JSON.stringify(await (await call('config')).json()).includes('New fictional product'));
+  assert.equal((await call('admin/catalogue/publish',{method:'POST',jwt:admin,body:{version:catalogue.version}})).status,409);
+  // Keep original revision for the existing lifecycle test; publish later.
+
   const created=await call('enquiries',{method:'POST',body:request});assert.equal(created.status,201);const {id}=await created.json();
   const duplicate=await call('enquiries',{method:'POST',body:request});assert.equal((await duplicate.json()).id,id);
   assert.equal((await call('orders/'+id,{token:randomHex()})).status,404);
   const path='admin/orders/'+id;
-  const first=await (await call(path,{jwt:admin})).json();assert.equal(first.order.details['Item 1 — Product'],'2x Kit');
+  const first=await (await call(path,{jwt:admin})).json();assert.equal(first.order.details['Item 1 — Product'],'1x Standard Fight Shorts');
   const patch={version:first.order.version,status:'Designing',deposit_paid:false,quote_pence:15000,deposit_pence:5000,due_date:'',tracking:'',notes:'private supplier info'};
   assert.equal((await call(path,{method:'PATCH',jwt:admin,body:patch})).status,400);
   assert.equal((await call(path,{method:'PATCH',jwt:admin,body:{...patch,deposit_paid:true}})).status,200);
@@ -191,6 +206,16 @@ test('order lifecycle, authorisation, duplicate submissions, deposits, messages 
   const usage=await env.DB.prepare('SELECT bytes FROM artwork_usage WHERE id=1').first();assert.equal(usage.bytes,png.length*2);
   await env.DB.prepare('UPDATE artwork_usage SET bytes=1073741824 WHERE id=1').run();
   assert.equal((await call('orders/'+id+'/files',{...uploadOptions,token:rotated.token,extra:{...uploadOptions.extra,'X-Upload-Id':crypto.randomUUID()}})).status,409);
+  const publishedCatalogue=await call('admin/catalogue/publish',{method:'POST',jwt:admin,body:{version:savedDraft.version}});assert.equal(publishedCatalogue.status,200);
+  const publicCatalogue=await (await call('config')).json();assert.equal(publicCatalogue.catalogueRevision,1);assert.ok(JSON.stringify(publicCatalogue.catalogue).includes('New fictional product'));assert.ok(!('draft' in publicCatalogue));
+  const newRequest={...request,submissionId:crypto.randomUUID(),token:randomHex(),catalogueRevision:1,items:[{garmentType:'New fictional product',quantity:2}]};
+  assert.equal((await call('enquiries',{method:'POST',body:{...newRequest,items:[{garmentType:'New fictional product',quantity:1}]}})).status,400);
+  const newOrder=await call('enquiries',{method:'POST',body:newRequest});assert.equal(newOrder.status,201);const newId=(await newOrder.json()).id;
+  assert.equal((await (await call('orders/'+newId,{token:newRequest.token})).json()).order.details['Estimated Total'],'From £25');
+  const sportRequest={...newRequest,source:'Sports enquiry',submissionId:crypto.randomUUID(),token:randomHex(),details:{Name:'Test Customer',Email:'customer@example.com','Sport Category':'Fight Wear','Items Needed':'New fictional option'}};
+  assert.equal((await call('enquiries',{method:'POST',body:{...sportRequest,details:{...sportRequest.details,'Items Needed':'Invalid option'}}})).status,400);
+  assert.equal((await call('enquiries',{method:'POST',body:sportRequest})).status,201);
+  assert.equal((await (await call('orders/'+id,{token:rotated.token})).json()).order.details['Estimated Total'],'From £120');
   const signedAgain=await call(auth+'login',{method:'POST',body:login});assert.equal(signedAgain.status,200);const secondCookie=signedAgain.headers.get('Set-Cookie').split(';')[0];
   assert.equal((await call(auth+'password',{method:'POST',jwt:admin,body:{currentPassword:'wrong',newPassword,turnstileToken:'valid'}})).status,401);
   assert.equal((await call(auth+'password',{method:'POST',jwt:admin,body:{currentPassword:password,newPassword,turnstileToken:'valid'}})).status,200);

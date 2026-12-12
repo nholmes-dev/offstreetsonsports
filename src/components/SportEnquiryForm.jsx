@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import {DEFAULT_CATALOGUE} from '../catalogue';
 import { useOrderSubmission, OrderSecurity, OrderReceipt, SubmissionArtwork } from './OrderSubmission';
 import { motion } from 'framer-motion';
 import { CheckCircle, Send } from 'lucide-react';
@@ -8,39 +9,10 @@ const fadeUp = {
   visible: (i = 0) => ({ y: 0, opacity: 1, transition: { duration: 0.5, delay: i * 0.08 } }),
 };
 
-const SPORT_FIELDS = {
-  'Fight Wear': [
-    { id: 'discipline', label: 'Fight Discipline', type: 'select', options: ['Boxing', 'MMA', 'Muay Thai', 'Brazilian Jiu-Jitsu', 'Kickboxing', 'Other'] },
-    { id: 'items', label: 'Items Needed', type: 'select', options: ['Fight Shorts', 'Ring Jacket', 'Full Fighter Bundle (Shorts + Jacket + Top)', 'Training Kit', 'Other / Multiple'] },
-    { id: 'fighterName', label: 'Fighter / Gym Name for Customisation', type: 'text', placeholder: 'e.g. Team Lioness Boxing' },
-  ],
-  'Rugby Kits': [
-    { id: 'teamName', label: 'Team / Club Name', type: 'text', placeholder: 'e.g. Northfields RFC' },
-    { id: 'kitType', label: 'Kit Type', type: 'select', options: ['Home Kit', 'Away Kit', 'Home & Away', 'Training Kit', 'Full Club Package'] },
-    { id: 'league', label: 'League / Division (optional)', type: 'text', placeholder: 'e.g. National League 2' },
-  ],
-  'Football Kits': [
-    { id: 'teamName', label: 'Team / Club Name', type: 'text', placeholder: 'e.g. Oakfield FC' },
-    { id: 'kitType', label: 'Kit Type', type: 'select', options: ['Home Kit', 'Away Kit', 'Home & Away', 'Goalkeeper Kit', 'Training Kit', 'Full Club Package'] },
-    { id: 'league', label: 'League / Division (optional)', type: 'text', placeholder: 'e.g. Sunday League Division 1' },
-  ],
-  'Gym Wear': [
-    { id: 'gymName', label: 'Gym / Brand Name', type: 'text', placeholder: 'e.g. Elite Fitness' },
-    { id: 'items', label: 'Items Needed', type: 'select', options: ['T-Shirts', 'Hoodies', 'Shorts', 'Full Training Set', 'Mixed Items'] },
-  ],
-  'Dancewear': [
-    { id: 'danceStyle', label: 'Dance Style', type: 'select', options: ['Street Dance', 'Ballet / Contemporary', 'Cheerleading', 'Competition Dance', 'Other'] },
-    { id: 'groupName', label: 'Group / School Name', type: 'text', placeholder: 'e.g. Rhythm Dance Academy' },
-    { id: 'eventType', label: 'Event / Purpose', type: 'text', placeholder: 'e.g. Competition, end of year show' },
-  ],
-  'Custom & Other': [
-    { id: 'itemType', label: 'What Are You Looking For?', type: 'text', placeholder: 'e.g. Walkout flag, banner, custom hoodie...' },
-    { id: 'purpose', label: 'Purpose / Event', type: 'text', placeholder: 'e.g. Fight night walkout, club fundraiser' },
-  ],
-};
-
 export default function SportEnquiryForm({ sport }) {
-  const sportFields = SPORT_FIELDS[sport] || SPORT_FIELDS['Custom & Other'];
+  const submission = useOrderSubmission();
+  const fields=submission.config?.catalogue?.sports||DEFAULT_CATALOGUE.sports;
+  const sportFields=fields[sport]||fields['Custom & Other'];
 
   const [form, setForm] = useState({
     fullName: '', email: '', phone: '', quantity: '', colours: '', additionalInfo: '',
@@ -48,11 +20,10 @@ export default function SportEnquiryForm({ sport }) {
   });
   const [status, setStatus] = useState('idle');
   const [termsAccepted, setTermsAccepted] = useState(false);
-  const submission = useOrderSubmission();
 
   const set = (k, v) => setForm(p => ({ ...p, [k]: v }));
 
-  const isValid = form.fullName.length > 2 && form.email.includes('@');
+  const isValid = form.fullName.length > 2 && form.email.includes('@')&&sportFields.every(f=>!f.required||!!form[f.id]?.trim());
 
   const handleSubmit = async () => {
     setStatus('submitting');
@@ -110,10 +81,10 @@ export default function SportEnquiryForm({ sport }) {
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
         {sportFields.map((field, i) => (
           <motion.div key={field.id} variants={fadeUp} initial="hidden" whileInView="visible" viewport={{ once: true }} custom={i}>
-            <label className="block text-xs font-black uppercase tracking-widest text-zinc-400 mb-1.5">{field.label}</label>
+            <label className="block text-xs font-black uppercase tracking-widest text-zinc-400 mb-1.5">{field.label}{field.required?' *':''}</label>
             {field.type === 'select' ? (
               <select
-                value={form[field.id]}
+                value={form[field.id]||''}
                 onChange={e => set(field.id, e.target.value)}
                 className="w-full bg-zinc-900 border border-zinc-700 focus:border-brand rounded-lg px-4 py-3 text-white text-sm outline-none transition-colors"
               >
@@ -123,7 +94,7 @@ export default function SportEnquiryForm({ sport }) {
             ) : (
               <input
                 type="text"
-                value={form[field.id]}
+                value={form[field.id]||''}
                 onChange={e => set(field.id, e.target.value)}
                 placeholder={field.placeholder}
                 className="w-full bg-zinc-900 border border-zinc-700 focus:border-brand rounded-lg px-4 py-3 text-white text-sm outline-none transition-colors"

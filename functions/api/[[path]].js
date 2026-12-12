@@ -1,6 +1,7 @@
 import {adminIdentity,authStatus,setupAdmin,loginAdmin,logoutAdmin,changeAdminPassword,recoverAdmin,mfaStatus,beginMfa,enableMfa,disableMfa,clearCookie,AuthError} from '../_lib/access.js';
 import {STAGES,FINISHED,DEPOSIT_REQUIRED,validReference,validToken,randomHex} from '../../src/orderWorkflow.js';
 import {INVOICE_FIELDS,SETTINGS_FIELDS,fieldError} from '../../src/invoiceValidation.js';
+import {DEFAULT_CATALOGUE,validateCatalogue,productOf,estimatePence,estimateLabel} from '../../src/catalogue.js';
 const headers={'Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer'};
 const json=(data,status=200,extra={})=>Response.json(data,{status,headers:{...headers,...extra}});
 class Problem extends Error{constructor(status,message){super(message);this.status=status;}}
@@ -36,10 +37,58 @@ async function turnstile(request,env,token){
  if(!r.ok)fail(503,'Security check unavailable.');const v=await r.json();
  if(!v.success||(env.TURNSTILE_TEST_MODE!=='true'&&v.hostname!==new URL(request.url).hostname))fail(400,'Security check expired. Try again.');
 }
-async function notify(env,db,id,details){
- if(env.FORM_NOTIFICATIONS!=='true')return;let state='failed';
- try{const r=await fetch('https://formspree.io/f/xkolebrp',{method:'POST',headers:{'Content-Type':'application/json',Accept:'application/json'},body:JSON.stringify({...details,'Order Reference':id}),signal:AbortSignal.timeout(10000)});if(r.ok&&(await r.json()).ok)state='sent';}catch{}
+async function notify(env,db,id){
+ if(env.ORDER_EMAIL_NOTIFICATIONS!=='true')return;
+ let state='failed';
+ try{
+  if(!env.RESEND_API_KEY||!env.ORDER_EMAIL_FROM||!env.ORDER_EMAIL_TO||!env.ADMIN_ORIGIN)throw Error('Incomplete email settings');
+  const url=new URL(env.ADMIN_ORIGIN);if(url.protocol!=='https:'||url.origin!==env.ADMIN_ORIGIN)throw Error('Invalid admin origin');
+  const r=await fetch('https://api.resend.com/emails',{method:'POST',headers:{Authorization:'Bearer '+env.RESEND_API_KEY,'Content-Type':'application/json','Idempotency-Key':'oss-new-'+id},body:JSON.stringify({from:env.ORDER_EMAIL_FROM,to:[env.ORDER_EMAIL_TO],subject:'New Off Streets On Sports enquiry – '+id,text:'A new website enquiry has been saved.\nReference: '+id+'\nSign in to manage it: '+url.origin+'/admin?order='+encodeURIComponent(id)+'\nNo customer data is included in this notification.'}),signal:AbortSignal.timeout(10000)});
+  if(r.ok)state='sent';
+ }catch{}
  await q(db,'UPDATE orders SET notification=? WHERE id=?',state,id).run();
+}
+async function catalogueState(db){
+ const row=await db.prepare('SELECT * FROM catalogue_config WHERE id=1').first();
+ if(!row)fail(503,'Catalogue is not configured.');
+ const published=row.published_json?JSON.parse(row.published_json):DEFAULT_CATALOGUE;
+ return {version:row.version,revision:row.revision,published,draft:row.draft_json?JSON.parse(row.draft_json):published};
+}
+async function changeCatalogue(db,b,actor,publish=false){
+ const state=await catalogueState(db);if(b.version!==state.version)fail(409,'Catalogue changed. Reload before saving.');
+ const config=publish?state.draft:b.catalogue,validation=validateCatalogue(config);if(validation)fail(400,validation);
+ const data=JSON.stringify(config);if(data.length>100000)fail(400,'Catalogue is too large.');
+ if(publish){
+  const results=await db.batch([q(db,'INSERT INTO catalogue_history(revision,snapshot_json,actor) SELECT revision+1,?,? FROM catalogue_config WHERE id=1 AND version=?',data,actor,state.version),q(db,'UPDATE catalogue_config SET published_json=?,draft_json=?,version=version+1,revision=revision+1 WHERE id=1 AND version=?',data,data,state.version)]);
+  if(!results[1].meta.changes)fail(409,'Catalogue changed. Reload.');
+ }else{
+  const r=await q(db,'UPDATE catalogue_config SET draft_json=?,version=version+1 WHERE id=1 AND version=?',data,state.version).run();if(!r.meta.changes)fail(409,'Catalogue changed. Reload.');
+ }
+ return json(await catalogueState(db));
+}
+function checkCatalogueSubmission(state,b,d){
+ if(b.catalogueRevision!==state.revision)fail(409,'The product catalogue has changed. Refresh the page and review your enquiry.');
+ const c=state.published;
+ if(b.source==='Kit builder'){
+  if(!Array.isArray(b.items)||!b.items.length||b.items.length>20)fail(400,'Choose between 1 and 20 products.');
+  for(const key of Object.keys(d))if(key==='Estimated Total'||key==='Note'||/^Item \d+ — (Product|Estimate)$/.test(key))delete d[key];
+  let total=0,unknown=false;
+  b.items.forEach((item,i)=>{
+   if(!item||typeof item.garmentType!=='string')fail(400,'Invalid product.');
+   const p=productOf(c,item.garmentType);
+   if(!p||!Number.isSafeInteger(item.quantity)||item.quantity<p.minQty||item.quantity>10000)fail(400,'Invalid product or quantity. Review your selection.');
+   const price=estimatePence(c,item);unknown||=price==null;total+=price??0;
+   const key='Item '+(i+1);d[key+' — Product']=item.quantity+'x '+p.name;d[key+' — Estimate']=estimateLabel(price);
+  });
+  d['Estimated Total']=total>0?estimateLabel(total):'Price on enquiry';
+  if(unknown)d.Note='Some items are priced on enquiry and not included in the total above.';
+ }else{
+  const list=Object.hasOwn(c.sports,d['Sport Category'])?c.sports[d['Sport Category']]:null;
+  if(!list)fail(400,'Invalid sport category.');
+  for(const f of list){const v=d[f.label]||'';if(f.required&&!v.trim())fail(400,'Complete '+f.label+'.');if(f.type==='select'&&v&&!f.options.includes(v))fail(400,'Select a valid option for '+f.label+'.');}
+  delete d['Estimated Total'];delete d.Note;
+ }
+ d['Catalogue Revision']=String(state.revision);
 }
 async function createPublic(ctx){
  const {request,env}=ctx,db=env.DB,b=await body(request);
@@ -50,10 +99,11 @@ async function createPublic(ctx){
  const d=detailsOf(b),name=clean(d.Name,200),email=clean(d.Email,254);
  if(name.length<3||!/^\S+@\S+\.\S+$/.test(email))fail(400,'Enter a valid name and email.');
  await turnstile(request,env,b.turnstileToken);
+ checkCatalogueSubmission(await catalogueState(db),b,d);
  const id=newId(),title=clean(d['Sport Category']||d['Item 1 — Product']||b.source,200);
  try{await db.batch([q(db,'INSERT INTO orders(id,submission_id,token_hash,source,customer_name,email,phone,title,details_json,deposit_pence) VALUES(?,?,?,?,?,?,?,?,?,COALESCE((SELECT default_deposit_pence FROM business_settings WHERE id=1),0))',id,b.submissionId,tokenHash,b.source,name,email,clean(d.Phone,100),title,JSON.stringify(d)),event(db,id,'Customer','Created','Enquiry received',1)]);}
  catch(err){const existing=await q(db,'SELECT id,token_hash FROM orders WHERE submission_id=?',b.submissionId).first();if(existing?.token_hash===tokenHash)return json({id:existing.id});throw err;}
- ctx.waitUntil(notify(env,db,id,d).catch(()=>{}));return json({id},201);
+ ctx.waitUntil(notify(env,db,id).catch(()=>{}));return json({id},201);
 }
 async function settings(db){return await db.prepare('SELECT * FROM business_settings WHERE id=1').first();}
 async function saveSettings(db,b){
@@ -215,7 +265,7 @@ export async function onRequest(ctx){
  try{
   if(m!=='GET'&&request.headers.get('Origin')!==url.origin)fail(403,'Invalid request origin.');
   const enabled=env.ORDER_SYSTEM_ENABLED==='true';
-  if(p[0]==='config'&&p.length===1&&m==='GET'){if(enabled&&(!env.DB||!env.TURNSTILE_SITE_KEY||!env.TURNSTILE_SECRET))fail(503,'Order service configuration incomplete.');return json({enabled,siteKey:enabled?env.TURNSTILE_SITE_KEY:null,uploadsEnabled:enabled&&!!env.ARTWORK});}
+  if(p[0]==='config'&&p.length===1&&m==='GET'){if(enabled&&(!env.DB||!env.TURNSTILE_SITE_KEY||!env.TURNSTILE_SECRET))fail(503,'Order service configuration incomplete.');const c=enabled?await catalogueState(env.DB):null;return json({enabled,siteKey:enabled?env.TURNSTILE_SITE_KEY:null,uploadsEnabled:enabled&&!!env.ARTWORK,catalogue:c?.published||DEFAULT_CATALOGUE,catalogueRevision:c?.revision??0});}
   if(!enabled||!env.DB)fail(503,'Order management is not configured.');
   const db=env.DB;
   if(p[0]==='enquiries'&&p.length===1&&m==='POST')return await createPublic(ctx);
@@ -242,6 +292,9 @@ export async function onRequest(ctx){
    if(p[1]==='me'&&p.length===2&&m==='GET')return json({username:actor,publicOrigin:env.PUBLIC_ORDER_ORIGIN||url.origin});
    if(p[1]==='settings'&&p.length===2&&m==='GET')return json(await settings(db));
    if(p[1]==='settings'&&p.length===2&&m==='PATCH')return await saveSettings(db,await body(request));
+   if(p[1]==='catalogue'&&p.length===2&&m==='GET')return json(await catalogueState(db));
+   if(p[1]==='catalogue'&&p.length===2&&m==='PATCH')return await changeCatalogue(db,await body(request),actor);
+   if(p[1]==='catalogue'&&p[2]==='publish'&&p.length===3&&m==='POST')return await changeCatalogue(db,await body(request),actor,true);
    if(p[1]==='agenda'&&p.length===2&&m==='GET')return await agenda(db);
    if(p[1]==='financials'&&p.length===2&&m==='GET')return await financials(db);
    if(p[1]==='export'&&p.length===2&&m==='GET')return await exportOrders(db,url);
