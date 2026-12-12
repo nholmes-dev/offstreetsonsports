@@ -77,6 +77,7 @@ export async function loginAdmin(request,env,b,challenge){
  const candidate=user||{salt:'00000000000000000000000000000000',password_hash:'0'.repeat(64)};
  const ok=await verifyPassword(env,b.password,candidate);
  if(!user||!ok){await audit(env,username,'Sign-in failed');fail(401,'Incorrect username or password.');}
+ if(user.mfa_secret){if(!await consumeFactor(env,user,b.factor)){await audit(env,username,'Second factor failed');fail(401,'Enter a valid, unused authenticator or recovery code.');}}
  const setCookie=await createSession(env,user.username,user.credential_version);await audit(env,username,'Signed in');return {username,setCookie};
 }
 export async function logoutAdmin(request,env){
@@ -88,6 +89,7 @@ export async function changeAdminPassword(request,env,b,challenge){
  await challenge();await throttle(env,request,session.username);
  const user=await q(env.DB,'SELECT * FROM admin_users WHERE username=?',session.username).first();
  if(!user||user.credential_version!==session.credential_version||!(await verifyPassword(env,b.currentPassword,user)))fail(401,'Current password is incorrect.');
+ if(user.mfa_secret&&!await consumeFactor(env,user,b.factor))fail(401,'Enter a valid, unused authenticator or recovery code.');
  const salt=randomHex(16),hash=await passwordHash(env,b.newPassword,salt);
  const updated=await q(env.DB,'UPDATE admin_users SET salt=?,password_hash=?,credential_version=credential_version+1 WHERE username=? AND credential_version=?',salt,hash,user.username,user.credential_version).run();
  if(!updated.meta.changes)fail(409,'Credentials changed. Sign in again.');
@@ -109,9 +111,98 @@ export async function recoverAdmin(request,env,b,challenge){
  try{
  await env.DB.batch([
   q(env.DB,'INSERT INTO admin_recovery_used(token_hash,used_at) VALUES(?,?)',tokenHash,stamp()),
-  q(env.DB,'UPDATE admin_users SET salt=?,password_hash=?,credential_version=credential_version+1 WHERE username=?',salt,hash,username),
+  q(env.DB,'UPDATE admin_users SET salt=?,password_hash=?,credential_version=credential_version+1,mfa_secret=NULL,mfa_last_step=-1 WHERE username=?',salt,hash,username),
+  q(env.DB,'DELETE FROM admin_mfa_codes WHERE username=?',username),
+  q(env.DB,'DELETE FROM admin_mfa_pending WHERE username=?',username),
   q(env.DB,'DELETE FROM admin_sessions WHERE username=?',username),
   q(env.DB,'INSERT INTO admin_auth_events(username,kind,created_at) VALUES(?,?,?)',username,'Password recovered',stamp())
  ]);
  }catch{fail(409,'Recovery code already used or recovery failed. Contact your website administrator.');}
+}
+
+// RFC 6238 (30 seconds, 6 digits, HMAC-SHA1). Secret encrypted using a
+// domain-separated AES-GCM key derived from the existing independent pepper.
+const alphabet='ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+export function base32(bytes){
+ let n=0,bits=0,out='';for(const byte of bytes){bits=(bits<<8)|byte;n+=8;while(n>=5){n-=5;out+=alphabet[(bits>>>n)&31];}}if(n)out+=alphabet[(bits<<(5-n))&31];return out;
+}
+export async function totp(secret,step,digits=6){
+ const input=new Uint8Array(8);new DataView(input.buffer).setBigUint64(0,BigInt(step));
+ const key=await crypto.subtle.importKey('raw',secret,{name:'HMAC',hash:'SHA-1'},false,['sign']);
+ const h=new Uint8Array(await crypto.subtle.sign('HMAC',key,input)),offset=h[h.length-1]&15;
+ return String((new DataView(h.buffer).getUint32(offset)&0x7fffffff)%(10**digits)).padStart(digits,'0');
+}
+async function encryptionKey(env){return crypto.subtle.importKey('raw',unhex(await mac(env,'oss-mfa-encryption-v1')),'AES-GCM',false,['encrypt','decrypt']);}
+async function encryptSecret(env,username,secret){
+ const iv=crypto.getRandomValues(new Uint8Array(12)),encrypted=await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:enc.encode(username)},await encryptionKey(env),secret);
+ return hex(iv)+':'+hex(encrypted);
+}
+async function decryptSecret(env,username,value){
+ const [iv,cipher]=value.split(':');
+ return new Uint8Array(await crypto.subtle.decrypt({name:'AES-GCM',iv:unhex(iv),additionalData:enc.encode(username)},await encryptionKey(env),unhex(cipher)));
+}
+async function matchStep(secret,code){
+ if(typeof code!=='string'||!/^\d{6}$/.test(code))return null;
+ const current=Math.floor(stamp()/30);for(const step of [current,current-1,current+1])if(await totp(secret,step)===code)return step;
+ return null;
+}
+async function consumeFactor(env,user,factor){
+ if(typeof factor!=='string'||factor.length>80)return false;
+ const code=factor.trim().toLowerCase();
+ if(/^[a-f0-9]{32}$/.test(code)){
+  const result=await q(env.DB,'DELETE FROM admin_mfa_codes WHERE username=? AND code_hash=? AND EXISTS(SELECT 1 FROM admin_users WHERE username=? AND credential_version=? AND mfa_secret IS NOT NULL)',user.username,await mac(env,'recovery-code:'+user.username+':'+code),user.username,user.credential_version).run();
+  return !!result.meta.changes;
+ }
+ const step=await matchStep(await decryptSecret(env,user.username,user.mfa_secret),code);
+ if(step===null)return false;
+ const updated=await q(env.DB,'UPDATE admin_users SET mfa_last_step=? WHERE username=? AND credential_version=? AND mfa_secret=? AND mfa_last_step<?',step,user.username,user.credential_version,user.mfa_secret,step).run();
+ return !!updated.meta.changes;
+}
+export async function mfaStatus(request,env){
+ const session=await sessionRecord(request,env);if(!session)fail(401,'Sign in again.');
+ const user=await q(env.DB,'SELECT mfa_secret FROM admin_users WHERE username=?',session.username).first();
+ return {enabled:!!user?.mfa_secret};
+}
+async function verifyOwner(request,env,b,challenge){
+ const session=await sessionRecord(request,env);if(!session)fail(401,'Sign in again.');
+ if(typeof b.password!=='string'||b.password.length>128)fail(400,'Enter your current password.');
+ await challenge();await throttle(env,request,session.username);
+ const user=await q(env.DB,'SELECT * FROM admin_users WHERE username=?',session.username).first();
+ if(!user||user.credential_version!==session.credential_version||!await verifyPassword(env,b.password,user))fail(403,'Current password is incorrect.');
+ return user;
+}
+export async function beginMfa(request,env,b,challenge){
+ const user=await verifyOwner(request,env,b,challenge);
+ if(user.mfa_secret)fail(409,'Two-factor authentication is already enabled.');
+ const secret=crypto.getRandomValues(new Uint8Array(20)),encrypted=await encryptSecret(env,user.username,secret);
+ await q(env.DB,'INSERT INTO admin_mfa_pending(username,encrypted_secret,credential_version,expires_at) VALUES(?,?,?,?) ON CONFLICT(username) DO UPDATE SET encrypted_secret=excluded.encrypted_secret,credential_version=excluded.credential_version,expires_at=excluded.expires_at',user.username,encrypted,user.credential_version,stamp()+600).run();
+ return {secret:base32(secret),account:user.username,issuer:'Off Streets On Sports'};
+}
+export async function enableMfa(request,env,b,challenge){
+ const user=await verifyOwner(request,env,b,challenge);if(user.mfa_secret)fail(409,'Two-factor authentication is already enabled.');
+ const pending=await q(env.DB,'SELECT * FROM admin_mfa_pending WHERE username=? AND credential_version=? AND expires_at>?',user.username,user.credential_version,stamp()).first();
+ if(!pending)fail(409,'Setup expired. Start again.');
+ const step=await matchStep(await decryptSecret(env,user.username,pending.encrypted_secret),b.factor);
+ if(step===null)fail(403,'Authenticator code is incorrect. Try a fresh code.');
+ const codes=Array.from({length:8},()=>randomHex(16));
+ const changes=await q(env.DB,'UPDATE admin_users SET mfa_secret=?,mfa_last_step=?,credential_version=credential_version+1 WHERE username=? AND credential_version=? AND mfa_secret IS NULL AND EXISTS(SELECT 1 FROM admin_mfa_pending WHERE username=? AND encrypted_secret=? AND expires_at>?)',pending.encrypted_secret,step,user.username,user.credential_version,user.username,pending.encrypted_secret,stamp()).run();
+ if(!changes.meta.changes)fail(409,'Setup changed. Sign in again.');
+ // A failed code write leaves MFA enabled, never bypassed; trusted recovery remains available.
+ await env.DB.batch([
+ q(env.DB,'DELETE FROM admin_mfa_pending WHERE username=?',user.username),
+ q(env.DB,'DELETE FROM admin_mfa_codes WHERE username=?',user.username),
+ ...await Promise.all(codes.map(async code=>q(env.DB,'INSERT INTO admin_mfa_codes(username,code_hash) VALUES(?,?)',user.username,await mac(env,'recovery-code:'+user.username+':'+code)))),
+ q(env.DB,'DELETE FROM admin_sessions WHERE username=?',user.username),
+ q(env.DB,'INSERT INTO admin_auth_events(username,kind,created_at) VALUES(?,?,?)',user.username,'MFA enabled',stamp())
+ ]);
+ return {codes};
+}
+export async function disableMfa(request,env,b,challenge){
+ const user=await verifyOwner(request,env,b,challenge);
+ if(!user.mfa_secret)fail(409,'Two-factor authentication is not enabled.');
+ if(!await consumeFactor(env,user,b.factor))fail(403,'Enter a valid, unused authenticator or recovery code.');
+ const changed=await q(env.DB,'UPDATE admin_users SET mfa_secret=NULL,mfa_last_step=-1,credential_version=credential_version+1 WHERE username=? AND credential_version=?',user.username,user.credential_version).run();
+ if(!changed.meta.changes)fail(409,'Credentials changed. Sign in again.');
+ await env.DB.batch([q(env.DB,'DELETE FROM admin_mfa_codes WHERE username=?',user.username),q(env.DB,'DELETE FROM admin_mfa_pending WHERE username=?',user.username),q(env.DB,'DELETE FROM admin_sessions WHERE username=?',user.username)]);
+ await audit(env,user.username,'MFA disabled');
 }
