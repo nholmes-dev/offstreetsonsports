@@ -1,9 +1,13 @@
 import {useEffect,useRef,useState} from 'react';
 import {randomHex,orderLink} from '../orderWorkflow';
 
+export function checkAdminSession(path,res){
+ if(res.status===401&&path.startsWith('admin/')&&!path.startsWith('admin/auth/'))window.dispatchEvent(new Event('oss-session-expired'));
+}
 export async function orderApi(path,options={}){
  const {token,body,headers,...rest}=options;
  const res=await fetch('/api/'+path,{...rest,credentials:'same-origin',cache:'no-store',headers:{Accept:'application/json',...(body?{'Content-Type':'application/json'}:{}),...(token?{Authorization:'Bearer '+token}:{}),...headers},...(body?{body:JSON.stringify(body)}:{})});
+ checkAdminSession(path,res);
  const data=await res.json().catch(()=>null);
  if(!res.ok||!data)throw new Error(data?.error||'Unable to connect. Please refresh and try again.');
  return data;
