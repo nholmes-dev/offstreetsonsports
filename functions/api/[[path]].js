@@ -1,4 +1,4 @@
-import {adminIdentity,authStatus,setupAdmin,loginAdmin,logoutAdmin,changeAdminPassword,recoverAdmin,clearCookie,AuthError} from '../_lib/access.js';
+import {adminIdentity,authStatus,setupAdmin,loginAdmin,logoutAdmin,changeAdminPassword,recoverAdmin,mfaStatus,beginMfa,enableMfa,disableMfa,clearCookie,AuthError} from '../_lib/access.js';
 import {STAGES,FINISHED,DEPOSIT_REQUIRED,validReference,validToken,randomHex} from '../../src/orderWorkflow.js';
 const headers={'Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer'};
 const json=(data,status=200,extra={})=>Response.json(data,{status,headers:{...headers,...extra}});
@@ -50,15 +50,23 @@ async function createPublic(ctx){
  if(name.length<3||!/^\S+@\S+\.\S+$/.test(email))fail(400,'Enter a valid name and email.');
  await turnstile(request,env,b.turnstileToken);
  const id=newId(),title=clean(d['Sport Category']||d['Item 1 — Product']||b.source,200);
- try{await db.batch([q(db,'INSERT INTO orders(id,submission_id,token_hash,source,customer_name,email,phone,title,details_json) VALUES(?,?,?,?,?,?,?,?,?)',id,b.submissionId,tokenHash,b.source,name,email,clean(d.Phone,100),title,JSON.stringify(d)),event(db,id,'Customer','Created','Enquiry received',1)]);}
+ try{await db.batch([q(db,'INSERT INTO orders(id,submission_id,token_hash,source,customer_name,email,phone,title,details_json,deposit_pence) VALUES(?,?,?,?,?,?,?,?,?,COALESCE((SELECT default_deposit_pence FROM business_settings WHERE id=1),0))',id,b.submissionId,tokenHash,b.source,name,email,clean(d.Phone,100),title,JSON.stringify(d)),event(db,id,'Customer','Created','Enquiry received',1)]);}
  catch(err){const existing=await q(db,'SELECT id,token_hash FROM orders WHERE submission_id=?',b.submissionId).first();if(existing?.token_hash===tokenHash)return json({id:existing.id});throw err;}
  ctx.waitUntil(notify(env,db,id,d).catch(()=>{}));return json({id},201);
 }
+async function settings(db){return await db.prepare('SELECT * FROM business_settings WHERE id=1').first();}
+async function saveSettings(db,b){
+ const current=await settings(db);if(b.version!==current.version)fail(409,'Settings changed. Reload before saving.');
+ if(!['unknown','non-vat','vat'].includes(b.vat_status))fail(400,'Select a VAT status.');
+ const deposit=money(b.default_deposit_pence,true);
+ const r=await q(db,'UPDATE business_settings SET seller_name=?,seller_address=?,seller_contact=?,vat_status=?,payment_details=?,payment_terms=?,default_deposit_pence=?,version=version+1 WHERE id=1 AND version=?',clean(b.seller_name,500),clean(b.seller_address,1000),clean(b.seller_contact,500),b.vat_status,clean(b.payment_details,1000),clean(b.payment_terms,2000),deposit,b.version).run();
+ if(!r.meta.changes)fail(409,'Settings changed. Reload before saving.');return json(await settings(db));
+}
 async function detail(env,o,admin){
- const db=env.DB,events=await q(db,'SELECT id,actor,kind,body,created_at FROM events WHERE order_id=? '+(admin?'':'AND visible=1 ')+'ORDER BY id DESC LIMIT 500',o.id).all(),attachments=await q(db,'SELECT id,name,mime,bytes,created_at FROM attachments WHERE order_id=? ORDER BY created_at',o.id).all();
+ const db=env.DB,events=await q(db,'SELECT id,actor,kind,body,created_at FROM events WHERE order_id=? '+(admin?'':'AND visible=1 ')+'ORDER BY id DESC LIMIT 500',o.id).all(),attachments=await q(db,'SELECT id,name,mime,bytes,created_at,review_state FROM attachments WHERE order_id=? '+(admin?'':'AND review_state<>\'rejected\' ')+'ORDER BY created_at',o.id).all();
  const proofs=await q(db,'SELECT p.revision,p.attachment_id,p.approved_at,p.created_at,a.name FROM design_proofs p JOIN attachments a ON a.id=p.attachment_id AND a.order_id=p.order_id WHERE p.order_id=? ORDER BY p.revision DESC',o.id).all();
  const invoice=admin?await q(db,'SELECT * FROM invoices WHERE order_id=?',o.id).first():null;
- return json({order:admin?adminView(o):publicView(o),events:events.results.reverse(),attachments:attachments.results,proofs:proofs.results,uploadsEnabled:!!env.ARTWORK,testDeleteEnabled:admin&&env.TEST_ORDER_DELETE_ENABLED==='true',invoice,invoiceEnabled:admin&&env.NON_VAT_INVOICES_ENABLED==='true'});
+ return json({order:admin?adminView(o):publicView(o),events:events.results.reverse(),attachments:attachments.results,proofs:proofs.results,uploadsEnabled:!!env.ARTWORK,testDeleteEnabled:admin&&env.TEST_ORDER_DELETE_ENABLED==='true',invoice,invoiceEnabled:admin&&env.NON_VAT_INVOICES_ENABLED==='true',businessSettings:admin?await settings(db):null});
 }
 async function upload(ctx,o,actor){
  const {env,request}=ctx,db=env.DB;if(!env.ARTWORK)fail(503,'Artwork storage is not configured.');if(FINISHED.includes(o.status))fail(409,'Order closed.');
@@ -76,11 +84,23 @@ async function upload(ctx,o,actor){
  catch(err){await env.ARTWORK.delete(key).catch(()=>{});await q(db,'DELETE FROM attachments WHERE id=?',id).run();throw err;}
  return json({id},201);
 }
-async function download(env,o,id){
+async function download(env,o,id,admin=false){
  if(!env.ARTWORK||!/^[a-f0-9]{32}$/.test(id))fail(404,'File not found.');
  const f=await q(env.DB,'SELECT * FROM attachments WHERE id=? AND order_id=?',id,o.id).first();if(!f)fail(404,'File not found.');
+ if(f.review_state==='rejected'||(!admin&&f.review_state!=='released'))fail(403,'File is not released. Contact Off Streets On Sports.');
  const object=await env.ARTWORK.get(o.id+'/'+id);if(!object)fail(404,'File not found.');
  return new Response(object.body,{headers:{...headers,'Content-Type':'application/octet-stream','Content-Disposition':'attachment; filename="'+f.name+'"','Content-Security-Policy':"default-src 'none'; sandbox"}});
+}
+async function reviewArtwork(ctx,o,id,actor){
+ const {env,request}=ctx,db=env.DB,b=await body(request);
+ if(!['released','rejected'].includes(b.state)||b.scanned!==true)fail(400,'Confirm the file has been checked using your approved security process.');
+ if(!validReference(o.id)||!/^[a-f0-9]{32}$/.test(id))fail(404,'File not found.');
+ const f=await q(db,'SELECT * FROM attachments WHERE order_id=? AND id=?',o.id,id).first();
+ if(!f||f.review_state!=='pending')fail(409,'Only pending files can be reviewed.');
+ if(!env.ARTWORK||!await env.ARTWORK.get(o.id+'/'+id))fail(404,'File not found.');
+ const r=await q(db,"UPDATE attachments SET review_state=?,reviewed_at="+now+" WHERE order_id=? AND id=? AND review_state='pending'",b.state,o.id,id).run();
+ if(!r.meta.changes)fail(409,'File review changed. Refresh the order.');
+ await event(db,o.id,actor,'Artwork review',f.name+' · '+b.state,0).run();return json({ok:true});
 }
 async function update(db,o,b,actor){
  if(b.version!==o.version)fail(409,'Order changed. Refresh before saving.');
@@ -122,8 +142,9 @@ async function publishProof(ctx,o,actor){
  if(!env.ARTWORK)fail(503,'Artwork storage is not configured.');
  if(!['Designing','Awaiting approval'].includes(o.status))fail(409,'Move the order to Designing or Awaiting approval first.');
  if(b.version!==o.version)fail(409,'Order changed. Refresh before publishing.');
- const file=await q(db,'SELECT id,name FROM attachments WHERE order_id=? AND id=?',o.id,clean(b.attachmentId,32)).first();
+ const file=await q(db,'SELECT id,name,review_state FROM attachments WHERE order_id=? AND id=?',o.id,clean(b.attachmentId,32)).first();
  if(!file||!await env.ARTWORK.get(o.id+'/'+file.id))fail(404,'Artwork file not found.');
+ if(file.review_state!=='released')fail(409,'Complete the artwork security review before publishing.');
  // Version guard on insert and order update; the D1 batch is atomic.
  const result=await db.batch([
  q(db,'INSERT INTO design_proofs(order_id,revision,attachment_id) SELECT id,(SELECT COALESCE(MAX(revision),0)+1 FROM design_proofs WHERE order_id=orders.id),? FROM orders WHERE id=? AND version=?',file.id,o.id,o.version),
@@ -159,7 +180,7 @@ async function issueInvoice(ctx,o){
 async function duplicateOrder(db,o,actor){
  const id=newId(),token=randomHex(),details=JSON.parse(o.details_json);
  for(const key of Object.keys(details))if(key==='Estimated Total'||key==='Note'||key.endsWith(' — Estimate'))delete details[key];
- await db.batch([q(db,'INSERT INTO orders(id,token_hash,source,customer_name,email,phone,title,details_json) VALUES(?,?,?,?,?,?,?,?)',id,await hash(token),'Repeat order',o.customer_name,o.email,o.phone,o.title,JSON.stringify(details)),event(db,id,actor,'Created','Repeat enquiry created from '+o.id)]);
+ await db.batch([q(db,'INSERT INTO orders(id,token_hash,source,customer_name,email,phone,title,details_json,deposit_pence) VALUES(?,?,?,?,?,?,?,?,COALESCE((SELECT default_deposit_pence FROM business_settings WHERE id=1),0))',id,await hash(token),'Repeat order',o.customer_name,o.email,o.phone,o.title,JSON.stringify(details)),event(db,id,actor,'Created','Repeat enquiry created from '+o.id)]);
  return json({id,token},201);
 }
 const csvCell=value=>{let s=String(value??'');if(/^[\s\u0000-\u001f]*[=+@-]/.test(s)||/^[\t\r\n]/.test(s))s="'"+s;return '"'+s.replace(/"/g,'""')+'"';};
@@ -197,18 +218,24 @@ export async function onRequest(ctx){
   if(p[0]==='admin'){
    if(p[1]==='auth'&&p.length===3){
     if(p[2]==='status'&&m==='GET')return json({...await authStatus(env),siteKey:env.TURNSTILE_SITE_KEY||null});
+    if(p[2]==='mfa'&&m==='GET')return json(await mfaStatus(request,env));
     if(p[2]==='logout'&&m==='POST'){await logoutAdmin(request,env);return json({ok:true},200,{'Set-Cookie':clearCookie()});}
-    if(m==='POST'&&['setup','login','password','recover'].includes(p[2])){
+    if(m==='POST'&&['setup','login','password','recover','mfa-begin','mfa-enable','mfa-disable'].includes(p[2])){
      const b=await body(request),challenge=()=>turnstile(request,env,b.turnstileToken);
      if(p[2]==='setup')return json(await setupAdmin(request,env,b,challenge),201);
      if(p[2]==='login'){const result=await loginAdmin(request,env,b,challenge);return json({username:result.username},200,{'Set-Cookie':result.setCookie});}
      if(p[2]==='recover'){await recoverAdmin(request,env,b,challenge);return json({ok:true},200,{'Set-Cookie':clearCookie()});}
+     if(p[2]==='mfa-begin')return json(await beginMfa(request,env,b,challenge));
+     if(p[2]==='mfa-enable')return json(await enableMfa(request,env,b,challenge),200,{'Set-Cookie':clearCookie()});
+     if(p[2]==='mfa-disable'){await disableMfa(request,env,b,challenge);return json({ok:true},200,{'Set-Cookie':clearCookie()});}
      await changeAdminPassword(request,env,b,challenge);return json({ok:true},200,{'Set-Cookie':clearCookie()});
     }
     fail(404,'Not found.');
    }
    const actor=await adminIdentity(request,env);if(!actor)fail(401,'Please sign in to the dashboard.');
    if(p[1]==='me'&&p.length===2&&m==='GET')return json({username:actor,publicOrigin:env.PUBLIC_ORDER_ORIGIN||url.origin});
+   if(p[1]==='settings'&&p.length===2&&m==='GET')return json(await settings(db));
+   if(p[1]==='settings'&&p.length===2&&m==='PATCH')return await saveSettings(db,await body(request));
    if(p[1]==='agenda'&&p.length===2&&m==='GET')return await agenda(db);
    if(p[1]==='financials'&&p.length===2&&m==='GET')return await financials(db);
    if(p[1]==='export'&&p.length===2&&m==='GET')return await exportOrders(db,url);
@@ -227,7 +254,7 @@ export async function onRequest(ctx){
     const b=await body(request),name=clean(b.name,200),title=clean(b.title,200),email=clean(b.email,254),phone=clean(b.phone,100);
     if(!name||!title||(email&&!/^\S+@\S+\.\S+$/.test(email)))fail(400,'Enter a customer, description and valid email if supplied.');
     const id=newId(),token=randomHex(),d={Name:name,Email:email,Phone:phone,Description:clean(b.description,10000)};
-    await db.batch([q(db,'INSERT INTO orders(id,token_hash,source,customer_name,email,phone,title,details_json) VALUES(?,?,?,?,?,?,?,?)',id,await hash(token),'Manual',name,email,phone,title,JSON.stringify(d)),event(db,id,actor,'Created','Enquiry received',1)]);return json({id,token},201);
+    await db.batch([q(db,'INSERT INTO orders(id,token_hash,source,customer_name,email,phone,title,details_json,deposit_pence) VALUES(?,?,?,?,?,?,?,?,COALESCE((SELECT default_deposit_pence FROM business_settings WHERE id=1),0))',id,await hash(token),'Manual',name,email,phone,title,JSON.stringify(d)),event(db,id,actor,'Created','Enquiry received',1)]);return json({id,token},201);
    }
    if(!validReference(p[2]))fail(404,'Order not found.');const o=await get(db,p[2]);if(!o)fail(404,'Order not found.');
    if(p.length===3&&m==='GET')return await detail(env,o,true);
@@ -254,7 +281,8 @@ export async function onRequest(ctx){
    }
    if(p[3]==='message'&&p.length===4&&m==='POST')return await message(db,o,request,'Off Streets On Sports');
    if(p[3]==='files'&&p.length===4&&m==='POST')return await upload(ctx,o,'Off Streets On Sports');
-   if(p[3]==='files'&&p.length===5&&m==='GET')return await download(env,o,p[4]);
+   if(p[3]==='files'&&p.length===6&&p[5]==='review'&&m==='POST')return await reviewArtwork(ctx,o,p[4],actor);
+   if(p[3]==='files'&&p.length===5&&m==='GET')return await download(env,o,p[4],true);
   }
   if(p[0]==='orders'&&validReference(p[1])){
    const token=(request.headers.get('Authorization')||'').replace(/^Bearer /,'');if(!validToken(token))fail(404,'Order link is invalid.');
