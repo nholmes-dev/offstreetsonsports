@@ -19,6 +19,8 @@ jobs:
       - run: npm run build
       - run: node --test tests/order-api.test.mjs
       - run: python3 tests/backup_check_test.py
+      - name: Install PDF verification tools
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends poppler-utils
       - name: Verify direct PDF generation in Chrome
         run: PDF_FIXTURE_OUTPUT="$RUNNER_TEMP/oss-pdf-fixtures" node tests/pdf-browser.mjs
       - name: Save fictional PDF fixtures and rendered pages
