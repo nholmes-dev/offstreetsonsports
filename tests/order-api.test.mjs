@@ -46,6 +46,8 @@ test('order lifecycle, authorisation, duplicate submissions, deposits, messages 
   assert.equal((await call('admin/orders',{jwt:'__Host-oss_admin='+randomHex()})).status,401);
   assert.equal((await call('admin/orders',{jwt:admin+'; '+admin})).status,401);
   assert.equal((await (await call('admin/me',{jwt:admin})).json()).username,'niomi');
+  assert.equal((await call('admin/me',{jwt:admin,override:{...env,ADMIN_ORIGIN:'https://admin.example'}})).status,404);
+  assert.equal((await call('admin/me',{jwt:admin,override:{...env,ADMIN_ORIGIN:'https://test.example'}})).status,200);
   const stored=await env.DB.prepare('SELECT * FROM admin_users').first();assert.notEqual(stored.password_hash,password);
   const storedSession=await env.DB.prepare('SELECT * FROM admin_sessions').first();assert.notEqual(storedSession.token_hash,admin.split('=')[1]);
   assert.equal((await call('config',{override:{}})).status,200);
@@ -141,6 +143,9 @@ test('order lifecycle, authorisation, duplicate submissions, deposits, messages 
   row=(await (await call(path,{jwt:admin})).json()).order;
   assert.equal((await call(path,{method:'PATCH',jwt:admin,body:{...costed,version:row.version,status:'Ordered / In production',quote_pence:17500}})).status,400);
   assert.equal((await call('orders/'+id+'/approve-proof',{method:'POST',token:rotated.token,body:{revision:2}})).status,409);
+  await env.DB.prepare("UPDATE attachments SET review_state='pending' WHERE id=?").bind(file.id).run();
+  assert.equal((await call('orders/'+id+'/approve-proof',{method:'POST',token:rotated.token,body:{revision:1}})).status,409);
+  assert.equal((await call(path+'/files/'+file.id+'/review',{method:'POST',jwt:admin,body:{state:'released',scanned:true}})).status,200);
   assert.equal((await call('orders/'+id+'/approve-proof',{method:'POST',token:rotated.token,body:{revision:1}})).status,200);
   row=(await (await call(path,{jwt:admin})).json()).order;
   assert.equal((await call(path+'/publish-proof',{method:'POST',jwt:admin,body:{version:row.version,attachmentId:recoveredFile.id}})).status,200);
