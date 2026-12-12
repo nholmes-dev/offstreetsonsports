@@ -22,7 +22,7 @@ test('order lifecycle, authorisation, duplicate submissions, deposits, messages 
  const originalFetch=globalThis.fetch;
  globalThis.fetch=async url=>String(url).includes('/siteverify')?Response.json({success:true,hostname:'test.example'}):(()=>{throw new Error('Unexpected network');})();
  const objects=new Map();
- const env={ORDER_SYSTEM_ENABLED:'true',DB:database(),ADMIN_AUTH_PEPPER:pepper,ADMIN_SETUP_TOKEN:setupToken,TURNSTILE_SITE_KEY:'test',TURNSTILE_SECRET:'test',ARTWORK:{put:async(k,v)=>objects.set(k,v),get:async k=>objects.has(k)?{body:objects.get(k)}:null,delete:async k=>objects.delete(k)}};
+ const env={ORDER_SYSTEM_ENABLED:'true',ADMIN_MFA_ENROLLMENT_ENABLED:'true',DB:database(),ADMIN_AUTH_PEPPER:pepper,ADMIN_SETUP_TOKEN:setupToken,TURNSTILE_SITE_KEY:'test',TURNSTILE_SECRET:'test',ARTWORK:{put:async(k,v)=>objects.set(k,v),get:async k=>objects.has(k)?{body:objects.get(k)}:null,delete:async k=>objects.delete(k)}};
  const call=async(path,{method='GET',body,token,jwt,origin='https://test.example',raw,extra={},override=env}={})=>{
   const req=new Request('https://test.example/api/'+path,{method,headers:{Origin:origin,...(body?{'Content-Type':'application/json'}:{}),...(token?{Authorization:'Bearer '+token}:{}),...(jwt?{Cookie:jwt}:{}),...extra},body:raw??(body?JSON.stringify(body):undefined)});
   return onRequest({request:req,env:override,waitUntil:()=>{}});
