@@ -1,9 +1,11 @@
 name: Dashboard checks
 on:
-  push:
-    branches: [dashboard]
   pull_request:
     branches: [main]
+  workflow_dispatch:
+concurrency:
+  group: dashboard-checks-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 permissions:
   contents: read
 jobs:

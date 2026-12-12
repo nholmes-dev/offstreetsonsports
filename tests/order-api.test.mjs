@@ -162,14 +162,22 @@ test('order lifecycle, authorisation, duplicate submissions, deposits, messages 
   const invoiceEnv={...env,NON_VAT_INVOICES_ENABLED:'true'},invoiceBody={version:row.version,nonVat:true,sellerName:'Test Seller',sellerAddress:'Fictional Address',sellerContact:'seller@example.com',buyerName:'Test Customer',buyerAddress:'Fictional Buyer Address',description:'Two custom kits',supplyDate:'2020-01-01'};
   assert.equal((await call(path+'/invoice',{method:'POST',jwt:admin,body:{...invoiceBody,nonVat:false},override:invoiceEnv})).status,409);
   assert.equal((await call(path+'/invoice',{method:'POST',jwt:admin,body:{...invoiceBody,buyerAddress:''},override:invoiceEnv})).status,400);
-  const inv=await call(path+'/invoice',{method:'POST',jwt:admin,body:invoiceBody,override:invoiceEnv});assert.equal(inv.status,201);const invoice=(await inv.json()).invoice;
-  assert.equal(invoice.total_pence,17500);assert.equal(invoice.paid_pence,7500);
+  for(const [key,max] of [['sellerAddress',1000],['buyerAddress',1000],['sellerName',500],['buyerName',500],['sellerContact',500],['description',4000]]){
+   const invalid=await call(path+'/invoice',{method:'POST',jwt:admin,body:{...invoiceBody,[key]:'X'.repeat(max+1)},override:invoiceEnv});
+   assert.equal(invalid.status,400);assert.match((await invalid.json()).error,/exceeds/);
+  }
+  assert.equal((await (await call(path,{jwt:admin})).json()).invoice,null);
+  const longSeller='Seller street\n'+'S'.repeat(980),longBuyer='Buyer street\n'+'B'.repeat(980);
+  const inv=await call(path+'/invoice',{method:'POST',jwt:admin,body:{...invoiceBody,sellerAddress:longSeller,buyerAddress:longBuyer},override:invoiceEnv});assert.equal(inv.status,201);const invoice=(await inv.json()).invoice;
+  assert.equal(invoice.total_pence,17500);assert.equal(invoice.paid_pence,7500);assert.equal(invoice.seller_address,longSeller);assert.equal(invoice.buyer_address,longBuyer);
   assert.equal((await call(path+'/invoice',{method:'POST',jwt:admin,body:invoiceBody,override:invoiceEnv})).status,409);
   assert.equal((await (await call('orders/'+id,{token:rotated.token})).json()).invoice,null);
   assert.equal((await (await call(path,{jwt:admin})).json()).invoice.id,invoice.id);
   assert.equal((await call('admin/settings')).status,401);
   const defaults=await (await call('admin/settings',{jwt:admin})).json();
   const savedSettings={...defaults,seller_name:'Private Seller',seller_address:'Private Address',payment_details:'Private bank data',payment_terms:'Private terms',vat_status:'non-vat',default_deposit_pence:5000};
+  assert.equal((await call('admin/settings',{method:'PATCH',jwt:admin,body:{...savedSettings,seller_address:'A'.repeat(1001)}})).status,400);
+  assert.equal((await (await call('admin/settings',{jwt:admin})).json()).version,defaults.version);
   assert.equal((await call('admin/settings',{method:'PATCH',jwt:admin,body:savedSettings})).status,200);
   assert.equal((await call('admin/settings',{method:'PATCH',jwt:admin,body:savedSettings})).status,409);
   const customerSettings=await (await call('orders/'+id,{token:rotated.token})).json();assert.equal(customerSettings.businessSettings,null);assert.ok(!JSON.stringify(customerSettings).includes('Private bank data'));

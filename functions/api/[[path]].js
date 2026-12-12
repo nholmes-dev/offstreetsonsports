@@ -1,5 +1,6 @@
 import {adminIdentity,authStatus,setupAdmin,loginAdmin,logoutAdmin,changeAdminPassword,recoverAdmin,mfaStatus,beginMfa,enableMfa,disableMfa,clearCookie,AuthError} from '../_lib/access.js';
 import {STAGES,FINISHED,DEPOSIT_REQUIRED,validReference,validToken,randomHex} from '../../src/orderWorkflow.js';
+import {INVOICE_FIELDS,SETTINGS_FIELDS,fieldError} from '../../src/invoiceValidation.js';
 const headers={'Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer'};
 const json=(data,status=200,extra={})=>Response.json(data,{status,headers:{...headers,...extra}});
 class Problem extends Error{constructor(status,message){super(message);this.status=status;}}
@@ -58,6 +59,7 @@ async function settings(db){return await db.prepare('SELECT * FROM business_sett
 async function saveSettings(db,b){
  const current=await settings(db);if(b.version!==current.version)fail(409,'Settings changed. Reload before saving.');
  if(!['unknown','non-vat','vat'].includes(b.vat_status))fail(400,'Select a VAT status.');
+ const validation=fieldError(b,SETTINGS_FIELDS);if(validation)fail(400,validation);
  const deposit=money(b.default_deposit_pence,true);
  const r=await q(db,'UPDATE business_settings SET seller_name=?,seller_address=?,seller_contact=?,vat_status=?,payment_details=?,payment_terms=?,default_deposit_pence=?,version=version+1 WHERE id=1 AND version=?',clean(b.seller_name,500),clean(b.seller_address,1000),clean(b.seller_contact,500),b.vat_status,clean(b.payment_details,1000),clean(b.payment_terms,2000),deposit,b.version).run();
  if(!r.meta.changes)fail(409,'Settings changed. Reload before saving.');return json(await settings(db));
@@ -169,8 +171,9 @@ async function issueInvoice(ctx,o){
  if(env.NON_VAT_INVOICES_ENABLED!=='true')fail(403,'Non-VAT invoices have not been enabled.');
  if(b.nonVat!==true||b.version!==o.version)fail(409,'Confirm non-VAT status and refresh the order.');
  if(!['Dispatched','Completed'].includes(o.status)||o.published_quote_pence==null||o.quote_accepted_revision!==o.quote_revision)fail(400,'A supplied order with an accepted published quote is required.');
- const fields=['sellerName','sellerAddress','sellerContact','buyerName','buyerAddress','description','supplyDate'];
- const v=Object.fromEntries(fields.map(k=>[k,clean(b[k],k==='description'?4000:500)]));
+ const validation=fieldError(b,INVOICE_FIELDS,true);if(validation)fail(400,validation);
+ const fields=Object.keys(INVOICE_FIELDS);
+ const v=Object.fromEntries(fields.map(k=>[k,b[k].trim()]));
  const today=new Date().toISOString().slice(0,10);
  if(fields.some(k=>!v[k])||!validDate(v.supplyDate)||v.supplyDate>today)fail(400,'Complete all invoice details and enter the actual supply date.');
  const existing=await q(db,'SELECT id FROM invoices WHERE order_id=?',o.id).first();if(existing)fail(409,'An invoice already exists. Use a separate correction process if necessary.');
