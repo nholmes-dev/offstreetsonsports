@@ -161,7 +161,7 @@ async function consumeFactor(env,user,factor){
 export async function mfaStatus(request,env){
  const session=await sessionRecord(request,env);if(!session)fail(401,'Sign in again.');
  const user=await q(env.DB,'SELECT mfa_secret FROM admin_users WHERE username=?',session.username).first();
- return {enabled:!!user?.mfa_secret};
+ return {enabled:!!user?.mfa_secret,enrollmentAvailable:env.ADMIN_MFA_ENROLLMENT_ENABLED==='true'};
 }
 async function verifyOwner(request,env,b,challenge){
  const session=await sessionRecord(request,env);if(!session)fail(401,'Sign in again.');
@@ -172,6 +172,7 @@ async function verifyOwner(request,env,b,challenge){
  return user;
 }
 export async function beginMfa(request,env,b,challenge){
+ if(env.ADMIN_MFA_ENROLLMENT_ENABLED!=='true')fail(403,'Authenticator enrollment is not enabled yet. Contact your website administrator.');
  const user=await verifyOwner(request,env,b,challenge);
  if(user.mfa_secret)fail(409,'Two-factor authentication is already enabled.');
  const secret=crypto.getRandomValues(new Uint8Array(20)),encrypted=await encryptSecret(env,user.username,secret);
@@ -179,22 +180,23 @@ export async function beginMfa(request,env,b,challenge){
  return {secret:base32(secret),account:user.username,issuer:'Off Streets On Sports'};
 }
 export async function enableMfa(request,env,b,challenge){
+ if(env.ADMIN_MFA_ENROLLMENT_ENABLED!=='true')fail(403,'Authenticator enrollment is not enabled yet.');
  const user=await verifyOwner(request,env,b,challenge);if(user.mfa_secret)fail(409,'Two-factor authentication is already enabled.');
  const pending=await q(env.DB,'SELECT * FROM admin_mfa_pending WHERE username=? AND credential_version=? AND expires_at>?',user.username,user.credential_version,stamp()).first();
  if(!pending)fail(409,'Setup expired. Start again.');
  const step=await matchStep(await decryptSecret(env,user.username,pending.encrypted_secret),b.factor);
  if(step===null)fail(403,'Authenticator code is incorrect. Try a fresh code.');
  const codes=Array.from({length:8},()=>randomHex(16));
- const changes=await q(env.DB,'UPDATE admin_users SET mfa_secret=?,mfa_last_step=?,credential_version=credential_version+1 WHERE username=? AND credential_version=? AND mfa_secret IS NULL AND EXISTS(SELECT 1 FROM admin_mfa_pending WHERE username=? AND encrypted_secret=? AND expires_at>?)',pending.encrypted_secret,step,user.username,user.credential_version,user.username,pending.encrypted_secret,stamp()).run();
- if(!changes.meta.changes)fail(409,'Setup changed. Sign in again.');
- // A failed code write leaves MFA enabled, never bypassed; trusted recovery remains available.
- await env.DB.batch([
- q(env.DB,'DELETE FROM admin_mfa_pending WHERE username=?',user.username),
- q(env.DB,'DELETE FROM admin_mfa_codes WHERE username=?',user.username),
- ...await Promise.all(codes.map(async code=>q(env.DB,'INSERT INTO admin_mfa_codes(username,code_hash) VALUES(?,?)',user.username,await mac(env,'recovery-code:'+user.username+':'+code)))),
- q(env.DB,'DELETE FROM admin_sessions WHERE username=?',user.username),
- q(env.DB,'INSERT INTO admin_auth_events(username,kind,created_at) VALUES(?,?,?)',user.username,'MFA enabled',stamp())
+ const next=user.credential_version+1,guard='EXISTS(SELECT 1 FROM admin_users WHERE username=? AND credential_version=? AND mfa_secret=?)',args=[user.username,next,pending.encrypted_secret];
+ const changes=await env.DB.batch([
+ q(env.DB,'UPDATE admin_users SET mfa_secret=?,mfa_last_step=?,credential_version=credential_version+1 WHERE username=? AND credential_version=? AND mfa_secret IS NULL AND EXISTS(SELECT 1 FROM admin_mfa_pending WHERE username=? AND encrypted_secret=? AND expires_at>?)',pending.encrypted_secret,step,user.username,user.credential_version,user.username,pending.encrypted_secret,stamp()),
+ q(env.DB,'DELETE FROM admin_mfa_pending WHERE username=? AND '+guard,user.username,...args),
+ q(env.DB,'DELETE FROM admin_mfa_codes WHERE username=? AND '+guard,user.username,...args),
+ ...await Promise.all(codes.map(async code=>q(env.DB,'INSERT INTO admin_mfa_codes(username,code_hash) SELECT ?,? WHERE '+guard,user.username,await mac(env,'recovery-code:'+user.username+':'+code),...args))),
+ q(env.DB,'DELETE FROM admin_sessions WHERE username=? AND '+guard,user.username,...args),
+ q(env.DB,'INSERT INTO admin_auth_events(username,kind,created_at) SELECT ?,?,? WHERE '+guard,user.username,'MFA enabled',stamp(),...args)
  ]);
+ if(!changes[0].meta.changes)fail(409,'Setup changed. Sign in again.');
  return {codes};
 }
 export async function disableMfa(request,env,b,challenge){
