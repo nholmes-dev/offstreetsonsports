@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><title>Isolated PDF fixture</title>
+<body><pre id="result">Pending</pre>
+<script type="module">
+import {downloadDocument} from '../src/documentPdf.js';
+const result=document.getElementById('result'),saved=[];
+const makeUrl=URL.createObjectURL.bind(URL);
+URL.createObjectURL=blob=>{saved.push(blob);return makeUrl(blob);};
+// Capture the exact Blob passed to the real download code, without opening a dialog.
+HTMLAnchorElement.prototype.click=function(){};
+const quote={id:'OSS-0123456789ABCDEF',quote_revision:3,quote_accepted_revision:3,customer_name:'TEST - PDF Customer',title:'Two custom sports kits',published_quote_pence:20000,deposit_paid:true,deposit_pence:5000,additional_paid_pence:15000};
+const invoice={id:1,order_id:quote.id,quote_revision:3,issue_date:'2026-12-12',supply_date:'2026-12-11',seller_name:'TEST - Seller',seller_address:'Fictional Street\nTest Town\nTE1 1ST',seller_contact:'seller@example.com',buyer_name:quote.customer_name,buyer_address:'Fictional Buyer Address',description:Array.from({length:60},(_,i)=>'Item '+(i+1)+' – Custom garment, size L, fictional artwork.').join('\n'),total_pence:20000,paid_pence:20000};
+try{
+ await downloadDocument('quote',quote);
+ await downloadDocument('invoice',invoice);
+ const data=await Promise.all(saved.map(blob=>new Promise((resolve,reject)=>{const r=new FileReader();r.onload=()=>resolve(r.result.split(',')[1]);r.onerror=reject;r.readAsDataURL(blob);})));
+ result.textContent=JSON.stringify({ok:true,data});
+}catch(e){result.textContent=JSON.stringify({ok:false,error:e.message});}
+</script></body></html>

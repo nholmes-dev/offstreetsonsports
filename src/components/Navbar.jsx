@@ -89,6 +89,8 @@ export default function Navbar() {
         {/* Mobile hamburger */}
         <button
           className="lg:hidden text-white hover:text-brand transition-colors p-1"
+          aria-label={isMenuOpen ? 'Close navigation menu' : 'Open navigation menu'}
+          aria-expanded={isMenuOpen}
           onClick={() => setIsMenuOpen(!isMenuOpen)}
         >
           {isMenuOpen ? <X size={28} /> : <Menu size={28} />}
@@ -108,6 +110,7 @@ export default function Navbar() {
 
           {/* Mobile sports dropdown */}
           <button
+            aria-expanded={isMobileSportsOpen}
             onClick={() => setIsMobileSportsOpen(v => !v)}
             className="flex items-center justify-center gap-2 text-zinc-300 text-center py-3 font-bold uppercase tracking-wide border border-zinc-800 rounded-md hover:border-zinc-600 hover:text-white transition-all"
           >

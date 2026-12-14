@@ -19,32 +19,32 @@ const sections = [
   {
     number: '02',
     title: 'What Data I Collect',
-    content: `When you submit a kit enquiry through my website, I collect the following personal information:\n\n• Full name\n• Email address\n• Phone number (optional)\n• Gym or team name (optional)\n• Order details and specifications you provide\n\nI do not collect payment card information. All payments are handled separately and directly.`
+    content: `When you submit a kit enquiry through my website, I collect the following personal information:\n\n• Full name\n• Email address\n• Phone number (optional)\n• Gym or team name (optional)\n• Order details and specifications you provide\n• Artwork, logos, messages and design approvals you submit\n• Quotes, invoice details and records of payments made separately\n\nI do not collect payment card information. All payments are handled separately and directly.`
   },
   {
     number: '03',
     title: 'How I Use Your Data',
-    content: `I use the information you provide solely to:\n\n• Respond to and process your kit enquiry\n• Communicate with you about your order\n• Send design mock-ups and approve your order before production\n\nI will never sell, rent, or share your personal data with third parties for marketing purposes.`
+    content: `I use the information you provide solely to:\n\n• Respond to and process your kit enquiry\n• Communicate with you about your order\n• Send design mock-ups and approve your order before production\n• Maintain order, invoice and payment records\n• Protect the website and customer order information against misuse\n\nI will never sell, rent, or share your personal data with third parties for marketing purposes.`
   },
   {
     number: '04',
     title: 'How Your Data Is Stored',
-    content: `Enquiry forms on this website are processed via Formspree, a third-party form service. Your submission is transmitted securely to my email. Formspree's privacy policy governs how form data is processed in transit.\n\nI retain your order details for a reasonable period to fulfil your order and handle any follow-up queries. You may request deletion of your data at any time.`
+    content: `Enquiries are stored in a private order management database hosted by Cloudflare. Uploaded artwork is held in private Cloudflare storage. Cloudflare Turnstile helps protect forms against spam and abuse.\n\nWhen order email notifications are enabled, Resend processes an internal notification containing the order reference and administrator dashboard link, rather than your enquiry answers, contact details or private customer link.\n\nPrivate order links allow access without creating a customer account. Anyone who has your full private link may access that order, so keep it confidential. Contact me if you lose the link or believe it has been shared with someone else.\n\nOrder records are retained as necessary to fulfil your order, handle follow-up queries and meet applicable accounting, legal and record-keeping obligations. You can request deletion, subject to those obligations.`
   },
   {
     number: '05',
     title: 'Cookies',
-    content: `This website does not use tracking, advertising, or analytics cookies. I do not run any third-party advertising or retargeting scripts.\n\nIf this changes in future, this policy will be updated accordingly.`
+    content: `The administrator dashboard uses an essential session cookie to keep authorised staff signed in. Cloudflare may use security technologies to protect the site and forms.\n\nThe homepage also displays Facebook reviews using an Elfsight widget. Third-party services may receive technical information, such as your IP address, and use cookies or similar technologies when their content is loaded. See their privacy information for details.`
   },
   {
     number: '06',
     title: 'Your Rights (GDPR)',
-    content: `Under the UK General Data Protection Regulation (UK GDPR), you have the right to:\n\n• Access the personal data I hold about you\n• Request correction of inaccurate data\n• Request deletion of your data\n• Object to processing of your data\n• Lodge a complaint with the Information Commissioner's Office (ICO)\n\nTo exercise any of these rights, please contact me at offstreetsonsports@gmail.com.`
+    content: `Under the UK General Data Protection Regulation (UK GDPR), you have the right to:\n\n• Access the personal data I hold about you\n• Request correction of inaccurate data\n• Request deletion of your data where applicable\n• Request restriction of processing or data portability where applicable\n• Object to processing of your data where applicable\n• Lodge a complaint with the Information Commissioner's Office (ICO)\n\nTo exercise any of these rights, please contact me at offstreetsonsports@gmail.com.`
   },
   {
     number: '07',
     title: 'Changes to This Policy',
-    content: `I may update this privacy policy from time to time. Any changes will be posted on this page with an updated revision date. Continued use of this website after changes constitutes acceptance of the updated policy.\n\nLast updated: July 2026`
+    content: `I may update this privacy policy from time to time. Any changes will be posted on this page with an updated revision date. \nLast updated: December 2026`
   }
 ];
 

@@ -1,110 +1,12 @@
 import { useState, useEffect, useRef } from 'react';
+import {DEFAULT_CATALOGUE,FIGHTER_BUNDLES,FIGHT_SHORTS,TSHIRT_BUNDLES,getTShirtBundle,productOf,estimatePence} from '../catalogue';
+import { useOrderSubmission, OrderSecurity, OrderReceipt, SubmissionArtwork } from '../components/OrderSubmission';
 import { motion, AnimatePresence } from 'framer-motion';
 import { ChevronRight, ChevronLeft, CheckCircle, Calculator, Plus, Trash2, User, Info, Mail, Sparkles } from 'lucide-react';
 
 // ─── Product catalogue ────────────────────────────────────────────────────────
 
-const categories = [
-  {
-    label: 'Team & Club Orders',
-    note: 'Minimum order of 10 pieces — pricing confirmed on enquiry.',
-    items: [
-      { name: 'Muay Thai Shorts', enquiryOnly: true },
-      { name: 'Jiu-Jitsu Gis', enquiryOnly: true },
-      { name: 'MMA Gear', enquiryOnly: true },
-      { name: 'Football Kits', enquiryOnly: true },
-      { name: 'Rugby Kits', enquiryOnly: true },
-    ],
-  },
-  {
-    label: 'Fighter Bundles',
-    note: 'Includes Ring Jacket, Fight Shorts, and T-Shirt or Vest',
-    items: [
-      { name: 'Kids Fighter Bundle', fromPrice: 150 },
-      { name: 'Adults Fighter Bundle', fromPrice: 250 },
-    ],
-  },
-  {
-    label: 'Fight Shorts',
-    items: [
-      { name: 'Standard Fight Shorts', fromPrice: 120 },
-      { name: 'Gladiator Shorts', fromPrice: 140 },
-    ],
-  },
-  {
-    label: 'Training Kit',
-    items: [{ name: 'Training T-Shirt & Shorts Set', fromPrice: 40 }],
-  },
-  {
-    label: 'Clothing',
-    items: [
-      { name: 'T-Shirt', fromPrice: 25 },
-      { name: 'Vest', fromPrice: 20 },
-      { name: 'Hoodie', fromPrice: 35 },
-    ],
-  },
-  {
-    label: 'Flags & Walkout Banners',
-    items: [
-      { name: 'Walkout Flag', fromPrice: 20 },
-      { name: 'Walkout Banner', fromPrice: 20 },
-    ],
-  },
-];
-
-const FIGHTER_BUNDLES = ['Kids Fighter Bundle', 'Adults Fighter Bundle'];
-const FIGHT_SHORTS    = ['Standard Fight Shorts', 'Gladiator Shorts'];
-const TSHIRT_BUNDLES  = [
-  { minQty: 20, price: 350 },
-  { minQty: 10, price: 200 },
-];
-
-const getProductInfo = (name) => {
-  for (const cat of categories) {
-    const found = cat.items.find((i) => i.name === name);
-    if (found) return found;
-  }
-  return null;
-};
-
-const priceLabel = (product) => {
-  if (!product) return '';
-  if (product.enquiryOnly) return 'Price on enquiry';
-  if (product.fixedPrice)  return `£${product.fixedPrice}`;
-  return `From £${product.fromPrice}`;
-};
-
-const getTShirtBundle = (qty) => TSHIRT_BUNDLES.find((b) => qty >= b.minQty) ?? null;
-
-const calculateItemEstimate = (item) => {
-  const product = getProductInfo(item.garmentType);
-  if (!product || product.enquiryOnly) return null;
-  const qty = parseInt(item.quantity) || 1;
-
-  let base;
-  if (item.garmentType === 'T-Shirt') {
-    if (qty > TSHIRT_BUNDLES[0].minQty) return null;
-    const bundle = getTShirtBundle(qty);
-    base = bundle ? bundle.price : product.fromPrice * qty;
-  } else {
-    base = (product.fixedPrice ?? product.fromPrice) * qty;
-  }
-
-  // Upgrades on standard fight shorts
-  if (FIGHT_SHORTS.includes(item.garmentType)) {
-    if (item.premiumMaterials) base += 20 * qty;
-    if (item.embroideredSideBand) base += 15 * qty;
-  }
-
-  // Upgrades on fight shorts inside a bundle
-  if (FIGHTER_BUNDLES.includes(item.garmentType)) {
-    const fs = item.bundleConfig?.fightShorts;
-    if (fs?.premiumMaterials) base += 20 * qty;
-    if (fs?.embroideredSideBand) base += 15 * qty;
-  }
-
-  return base;
-};
+const priceLabel=p=>p.enquiryOnly?'Price on enquiry':'From £'+p.fromPrice;
 
 // ─── Default state ─────────────────────────────────────────────────────────────
 
@@ -185,6 +87,11 @@ export default function Customise() {
   const [cart, setCart]               = useState([]);
   const [currentItem, setCurrentItem] = useState(emptyItem);
   const formRef = useRef(null);
+  const submission = useOrderSubmission();
+  const catalogue=submission.config?.catalogue||DEFAULT_CATALOGUE;
+  const categories=catalogue.categories.map(c=>({...c,items:c.items.filter(p=>p.active)})).filter(c=>c.items.length);
+  const getProductInfo=name=>productOf(catalogue,name);
+  const calculateItemEstimate=item=>{const p=estimatePence(catalogue,item);return p==null?null:p/100;};
 
   const nextStep = () => setStep((p) => p + 1);
   const prevStep = () => setStep((p) => p - 1);
@@ -212,7 +119,7 @@ export default function Customise() {
   }, [step, bundleSubStep, isBundle]);
 
   const grandEstimate  = cart.reduce((sum, item) => sum + (calculateItemEstimate(item) ?? 0), 0);
-  const hasEnquiryItems = cart.some((item) => getProductInfo(item.garmentType)?.enquiryOnly);
+  const hasEnquiryItems = cart.some(item=>calculateItemEstimate(item)==null);
 
   const commitItem = () => {
     setCart((prev) => [...prev, currentItem]);
@@ -276,17 +183,8 @@ export default function Customise() {
 
   const handleSubmit = async () => {
     setStatus('submitting');
-    try {
-      const res = await fetch('https://formspree.io/f/xkolebrp', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-        body: JSON.stringify(buildSubmissionPayload()),
-      });
-      const data = await res.json();
-      data.ok ? setStatus('success') : setStatus('error');
-    } catch {
-      setStatus('error');
-    }
+    const ok = await submission.submit(buildSubmissionPayload(), 'Kit builder', termsAccepted, {items:cart});
+    setStatus(ok ? 'success' : 'error');
   };
 
   const setBundle = (part, field, value) =>
@@ -311,7 +209,7 @@ export default function Customise() {
     return (
       <div className="max-w-2xl mx-auto p-6 text-center flex flex-col items-center justify-center min-h-[60vh]">
         <h2 className="text-4xl font-black uppercase mb-4">Something Went Wrong</h2>
-        <p className="text-zinc-400 mb-4">Your request couldn't be submitted. Please try again or email us directly.</p>
+        <p className="text-zinc-400 mb-4">{submission.error || "Your request couldn't be submitted. Please try again or email us directly."}</p>
         <a href="mailto:offstreetsonsports@gmail.com" className="text-brand font-bold text-lg hover:underline mb-8">offstreetsonsports@gmail.com</a>
         <button onClick={() => setStatus('idle')} className="bg-brand text-black px-6 py-3 rounded-lg font-bold hover:bg-[#c99338] transition-colors">Try Again</button>
       </div>
@@ -325,8 +223,9 @@ export default function Customise() {
         <CheckCircle className="text-brand w-24 h-24 mx-auto mb-6" />
         <h2 className="text-4xl font-black uppercase mb-4">Request Sent!</h2>
         <p className="text-zinc-400 mb-2">Thanks, {customerInfo.fullName.split(' ')[0]}! I'll review your specs and be in touch shortly.</p>
-        <p className="text-zinc-500 text-sm">
-          Don't forget to email any logos or artwork to{' '}
+        <OrderReceipt receipt={submission.receipt} />
+        <p className="text-zinc-500 text-sm mt-4">
+          You can also email logos or artwork to{' '}
           <a href="mailto:offstreetsonsports@gmail.com" className="text-brand font-bold hover:underline">offstreetsonsports@gmail.com</a>
         </p>
       </div>
@@ -419,7 +318,7 @@ export default function Customise() {
                             setCurrentItem({
                               ...emptyItem,
                               garmentType: product.name,
-                              quantity: product.enquiryOnly ? 10 : 1,
+                              quantity: product.minQty,
                             });
                             nextStep();
                           }}
@@ -464,25 +363,25 @@ export default function Customise() {
                     </label>
                     <input
                       type="number"
-                      min={isEnquiry ? 10 : 1}
+                      min={p?.minQty||1} max={10000}
                       value={currentItem.quantity}
                       onChange={(e) => {
                         const val = parseInt(e.target.value) || 0;
                         setCurrentItem({ ...currentItem, quantity: val });
                       }}
-                      className={`w-full bg-zinc-950 border rounded-lg p-4 text-xl focus:outline-none ${isEnquiry && qty < 10 ? 'border-red-500 focus:border-red-500' : 'border-zinc-700 focus:border-brand'}`}
+                      className={`w-full bg-zinc-950 border rounded-lg p-4 text-xl focus:outline-none ${qty < (p?.minQty||1) ? 'border-red-500 focus:border-red-500' : 'border-zinc-700 focus:border-brand'}`}
                     />
                     {isBundle && (
                       <p className="text-zinc-500 text-sm mt-2">Each bundle includes a Ring Jacket, Fight Shorts, and your choice of T-Shirt or Vest.</p>
                     )}
-                    {isEnquiry && qty < 10 && (
+                    {qty < (p?.minQty||1) && (
                       <p className="text-red-400 text-sm mt-2 flex items-center gap-1.5">
-                        <Info size={14} className="shrink-0" /> Minimum order is 10 pieces — please increase your quantity.
+                        <Info size={14} className="shrink-0" /> Minimum order is {p?.minQty||1} pieces — please increase your quantity.
                       </p>
                     )}
-                    {isEnquiry && qty >= 10 && (
+                    {p?.minQty>1 && qty >= p.minQty && (
                       <p className="text-zinc-500 text-sm mt-2 flex items-center gap-1.5">
-                        <Info size={14} className="text-zinc-600 shrink-0" /> Minimum order of 10 pieces for team &amp; club products
+                        <Info size={14} className="text-zinc-600 shrink-0" /> Minimum order of {p.minQty} pieces
                       </p>
                     )}
                     {!isBundle && !isEnquiry && p && (() => {
@@ -527,7 +426,7 @@ export default function Customise() {
                 <button onClick={prevStep} className="text-zinc-400 font-bold flex items-center gap-2 hover:text-white"><ChevronLeft size={20} /> Back</button>
                 <button
                   onClick={nextStep}
-                  disabled={!!(getProductInfo(currentItem.garmentType)?.enquiryOnly && (parseInt(currentItem.quantity) || 0) < 10)}
+                  disabled={!Number.isSafeInteger(currentItem.quantity)||currentItem.quantity<(getProductInfo(currentItem.garmentType)?.minQty||1)||currentItem.quantity>10000}
                   className="bg-brand text-black px-6 py-3 rounded-lg font-bold flex items-center gap-2 hover:bg-[#c99338] transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                   Next <ChevronRight size={20} />
@@ -751,8 +650,10 @@ export default function Customise() {
                     <a href="/privacy" target="_blank" rel="noreferrer" className="text-brand hover:underline font-bold">Privacy Policy</a>
                   </span>
                 </label>
-                <button onClick={handleSubmit} disabled={status === 'submitting' || !termsAccepted} className="bg-white text-black px-10 py-4 rounded-lg font-black hover:bg-zinc-200 uppercase tracking-wide disabled:opacity-50 disabled:cursor-not-allowed text-lg w-full sm:w-auto transition-all">
-                  {status === 'submitting' ? 'Sending...' : 'Submit Request'}
+                <SubmissionArtwork submission={submission} disabled={status === 'submitting'} />
+                <OrderSecurity submission={submission} />
+                <button onClick={handleSubmit} disabled={status === 'submitting' || !termsAccepted || !submission.ready} className="bg-white text-black px-10 py-4 rounded-lg font-black hover:bg-zinc-200 uppercase tracking-wide disabled:opacity-50 disabled:cursor-not-allowed text-lg w-full sm:w-auto transition-all">
+                  {status === 'submitting' ? (submission.progress || 'Sending...') : 'Submit Request'}
                 </button>
               </div>
             </motion.div>
